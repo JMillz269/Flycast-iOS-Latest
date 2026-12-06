@@ -1012,7 +1012,6 @@ static void gui_display_content()
 			scanner.get_mutex().unlock();
 		}
 		bool addContent = false;
-#if !defined(TARGET_IPHONE)
 		if (gameListEmpty && gui_state != GuiState::SelectDisk)
 		{
 			const char *label = T("Your game list is empty");
@@ -1025,12 +1024,18 @@ static void gui_display_content()
 				ImGui::NewLine();
 				ImGui::Text("%s", label);
 				ImguiStyleVar _(ImGuiStyleVar_FramePadding, ScaledVec2(20, 8));
+#ifdef TARGET_IPHONE
+				if (ImGui::Button(T("Import Games")))
+				{
+					pickIosFile();
+				}
+#else
 				addContent = ImGui::Button(T("Add Game Folder"));
+#endif
 				ImGui::PopFont();
 			}
 			ImGui::EndChild();
 		}
-#endif
         ImGui::PopStyleVar();
         addContentPath(addContent);
     }

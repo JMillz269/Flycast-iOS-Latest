@@ -23,3 +23,9 @@
 @interface FlycastViewController : GLKViewController <iCadeEventDelegate>
 
 @end
+
+// Copies (move == NO) or moves game files into Documents/ROMS on a background
+// queue, rescans the game list, then calls completion on the main queue.
+void iosImportGames(NSArray<NSURL *> *urls, BOOL move, void (^completion)(NSArray<NSURL *> *imported, NSError *lastError));
+// True if url is inside the app's Documents folder.
+BOOL iosIsInsideDocuments(NSURL *url);

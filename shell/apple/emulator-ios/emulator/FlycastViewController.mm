@@ -46,6 +46,10 @@
 #include "ios_mouse.h"
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
+#include "ui/gui.h"
+#include "ui/game_scanner.h"
+
+extern GameScanner scanner;
 
 #import "AltKit-Swift.h"
 
@@ -809,48 +813,129 @@ bool checkTryDebug()
 #endif
 }
 
-/*
 - (void)pickIosFile
 {
-	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.flyinghead.flycast.disk-image", @"com.pkware.zip-archive", @"org.7-zip.7-zip-archive"] inMode:UIDocumentPickerModeOpen];
-	picker.delegate = self;
-	picker.allowsMultipleSelection = true;
-	
-	[self presentViewController:picker animated:YES completion:nil];
-}
-
-- (void)pickIosFolder
-{
-	if (@available(iOS 14.0, *)) {
-		UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];
-		picker.delegate = self;
-		
-		[self presentViewController:picker animated:YES completion:nil];
+	NSMutableArray<UTType *> *types = [NSMutableArray arrayWithObject:UTTypeZIP];
+	for (NSString *identifier in @[@"org.7-zip.7-zip-archive", @"com.flyinghead.flycast.disk-image"])
+	{
+		UTType *type = [UTType typeWithIdentifier:identifier];
+		if (type != nil)
+			[types addObject:type];
 	}
+	// asCopy: iOS hands us private copies that can be moved into ROMS
+	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+	picker.delegate = self;
+	picker.allowsMultipleSelection = YES;
+
+	[self presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 {
-	for (NSURL *url in urls) {
-		if (url.fileURL)
+	iosImportGames(urls, YES, ^(NSArray<NSURL *> *imported, NSError *lastError) {
+		if (imported.count > 0)
 		{
-			[url startAccessingSecurityScopedResource];
-			gui_add_content_path(url.fileSystemRepresentation);
+			std::string msg = imported.count == 1 ? std::string(i18n::T("Imported 1 game"))
+					: strprintf(i18n::T("Imported %d games"), (int)imported.count);
+			os_notify(msg.c_str(), 3000);
 		}
-	}
+		if (lastError != nil)
+			gui_error(std::string(i18n::T("Import failed:")) + "\n" + lastError.localizedDescription.UTF8String);
+	});
 }
-*/
 
 @end
 
-void pickIosFolder()
+static NSURL *iosRomsFolder()
 {
-//	[flycastViewController pickIosFolder];
+	NSURL *documents = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+	return [documents URLByAppendingPathComponent:@"ROMS" isDirectory:YES];
+}
+
+BOOL iosIsInsideDocuments(NSURL *url)
+{
+	NSString *documents = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject
+			.URLByResolvingSymlinksInPath.path;
+	NSString *path = url.URLByResolvingSymlinksInPath.path;
+	return [path hasPrefix:[documents stringByAppendingString:@"/"]];
+}
+
+// Copies (or moves) a file into Documents/ROMS, replacing a file of the same name.
+static NSURL *importOneGame(NSURL *src, BOOL move, NSError **error)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSURL *romsDir = iosRomsFolder();
+	if (![fm createDirectoryAtURL:romsDir withIntermediateDirectories:YES attributes:nil error:error])
+		return nil;
+	NSURL *dest = [romsDir URLByAppendingPathComponent:src.lastPathComponent];
+	if ([dest.URLByResolvingSymlinksInPath.path isEqualToString:src.URLByResolvingSymlinksInPath.path])
+		return dest;
+
+	BOOL scoped = [src startAccessingSecurityScopedResource];
+	// Stage in tmp (same volume as Documents), then swap it in: a failed copy never
+	// destroys an existing file and the game scanner never sees a partial one
+	NSURL *staging = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+					  URLByAppendingPathComponent:[NSString stringWithFormat:@"import-%@-%@",
+												   NSUUID.UUID.UUIDString, src.lastPathComponent]];
+	BOOL ok = move ? [fm moveItemAtURL:src toURL:staging error:error]
+				   : [fm copyItemAtURL:src toURL:staging error:error];
+	if (scoped)
+		[src stopAccessingSecurityScopedResource];
+	if (!ok)
+		return nil;
+
+	if ([fm fileExistsAtPath:dest.path])
+		ok = [fm replaceItemAtURL:dest withItemAtURL:staging backupItemName:nil options:0 resultingItemURL:nil error:error];
+	else
+		ok = [fm moveItemAtURL:staging toURL:dest error:error];
+	if (!ok)
+	{
+		[fm removeItemAtURL:staging error:nil];
+		return nil;
+	}
+	return dest;
+}
+
+void iosImportGames(NSArray<NSURL *> *urls, BOOL move, void (^completion)(NSArray<NSURL *> *imported, NSError *lastError))
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSMutableArray<NSURL *> *imported = [NSMutableArray array];
+		NSError *lastError = nil;
+		for (NSURL *url in urls)
+		{
+			if (!url.fileURL)
+				continue;
+			NSError *error = nil;
+			NSURL *dest = importOneGame(url, move, &error);
+			if (dest != nil)
+				[imported addObject:dest];
+			else
+			{
+				NSLog(@"Game import of %@ failed: %@", url.lastPathComponent, error);
+				lastError = error;
+			}
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (imported.count > 0)
+				scanner.refresh();
+			if (completion != nil)
+				completion(imported, lastError);
+		});
+	});
 }
 
 void pickIosFile()
 {
-//	[flycastViewController pickIosFile];
+	// May be called while ImGui is drawing: present on the next main loop pass
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[flycastViewController pickIosFile];
+	});
+}
+
+void pickIosFolder()
+{
+	// The content folder is always Documents/ROMS on iOS
+	pickIosFile();
 }
 
 const char *getIosJitStatus()

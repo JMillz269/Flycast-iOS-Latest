@@ -28,6 +28,8 @@ BIOS files go in Files, Documents, BIOS
 <li>Fixed OpenMP iOS support. Can max out resolution settings on my iPhone 16 Pro Max at full speed</li>
 <li>Fixed DSP and VMU sounds. In Audio settings, Enable DSP/Enable VMU Sounds no longer crashes the app when a game is launched</li>
 <li>Retains all support for Dreamcast, Naomi, Naomi 2, and Atomiswave</li>
+<li>Import Games button (Settings, General, or the empty game list) copies disc images (CHD, GDI, CDI, CUE) and arcade ROM archives (ZIP, 7Z) into Documents/ROMS</li>
+<li>ZIP and 7Z arcade ROMs opened from the Files app or the share sheet are copied into Documents/ROMS and launched</li>
 <li>New renderer Vulkan (MoltenVK to Metal) in video settings!</li>
 <li>Exposes xBRZ upscaling for 2D textures in games. Works best with Vulkan. 
 <br>

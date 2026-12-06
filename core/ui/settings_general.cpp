@@ -360,7 +360,14 @@ void gui_settings_general()
     	ImguiStyleVar _(ImGuiStyleVar_FramePadding, ScaledVec2(24, 3));
 		if (ImGui::Button(T("Rescan Content")))
 			scanner.refresh();
+		ImGui::SameLine();
+		if (ImGui::Button(T("Import Games")))
+		{
+			pickIosFile();
+		}
     }
+    ImGui::SameLine();
+    ShowHelpMarker(T("Copy disc images (CHD, GDI, CDI, CUE) and arcade ROM archives (ZIP, 7Z) into the ROMS folder"));
 #endif
     ImGui::Spacing();
 	OptionCheckbox(T("Box Art Game List"), config::BoxartDisplayMode,

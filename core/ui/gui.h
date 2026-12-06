@@ -55,6 +55,10 @@ void gui_togglePause();
 std::string gui_getCurGameBoxartUrl();
 void gui_takeScreenshot();
 void gui_runOnUiThread(std::function<void()> function);
+#ifdef TARGET_IPHONE
+// Shows the iOS document picker to import games into Documents/ROMS
+void pickIosFile();
+#endif
 
 enum class GuiState {
 	Closed,

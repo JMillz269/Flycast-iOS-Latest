@@ -21,6 +21,7 @@
 //  Created by Lounge Katt on 2/6/14.
 //
 #import "AppDelegate.h"
+#import "FlycastViewController.h"
 #import <AVFoundation/AVFoundation.h>
 
 #include <mach/task.h>
@@ -29,6 +30,7 @@
 #include "log/LogManager.h"
 #include "cfg/option.h"
 #include "ui/gui.h"
+#include "oslib/i18n.h"
 
 static bool emulatorRunning;
 
@@ -110,6 +112,27 @@ static bool emulatorRunning;
 {
 	if (!url.fileURL)
 		return false;
+
+	// Arcade archives (zip/7z) look up their parent sets in the folder they're in,
+	// and copies iOS hands over (not opened in place) land in Documents/Inbox:
+	// import both into Documents/ROMS so they work and stay in the game list.
+	NSString *ext = url.pathExtension.lowercaseString;
+	BOOL isArchive = [ext isEqualToString:@"zip"] || [ext isEqualToString:@"7z"];
+	BOOL inPlace = [options[UIApplicationOpenURLOptionsOpenInPlaceKey] boolValue];
+	BOOL inDocuments = iosIsInsideDocuments(url);
+	BOOL inInbox = inDocuments && [url.path rangeOfString:@"/Inbox/"].location != NSNotFound;
+	if ((isArchive && !inDocuments) || !inPlace || inInbox)
+	{
+		iosImportGames(@[url], !inPlace || inInbox, ^(NSArray<NSURL *> *imported, NSError *lastError) {
+			if (imported.count > 0)
+				gui_start_game(imported.firstObject.fileSystemRepresentation);
+			else
+				gui_error(std::string(i18n::T("Import failed:")) + "\n"
+						  + (lastError != nil ? lastError.localizedDescription.UTF8String : url.lastPathComponent.UTF8String));
+		});
+		return true;
+	}
+
 	if (openedURL != nil)
 	{
 		[openedURL stopAccessingSecurityScopedResource];

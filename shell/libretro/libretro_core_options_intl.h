@@ -2200,7 +2200,7 @@ struct retro_core_options_v2 options_ar = {
 #define CATEGORY_INPUT_LABEL_AST "Controles"
 #define CATEGORY_INPUT_INFO_0_AST NULL
 #define CATEGORY_EXPANSIONS_LABEL_AST NULL
-#define CATEGORY_EXPANSIONS_INFO_0_AST NULL
+#define CATEGORY_EXPANSIONS_INFO_0_AST "Seleiciona'l preséu (VMU o preséu de vibración, por exemplu) conectáu a cada ralura d'espansión."
 #define CATEGORY_VMU_LABEL_AST NULL
 #define CATEGORY_VMU_INFO_0_AST NULL
 #define CORE_OPTION_NAME_REGION_LABEL_AST "Rexón"
@@ -2209,7 +2209,7 @@ struct retro_core_options_v2 options_ar = {
 #define OPTION_VAL_EUROPE_AST "Europa"
 #define OPTION_VAL_DEFAULT_AST NULL
 #define CORE_OPTION_NAME_LANGUAGE_LABEL_AST "Llingua"
-#define CORE_OPTION_NAME_LANGUAGE_INFO_0_AST NULL
+#define CORE_OPTION_NAME_LANGUAGE_INFO_0_AST "Camuda la llingua usada pola BIOS ya pol cualesquier xuegu que contenga delles llingües."
 #define OPTION_VAL_JAPANESE_AST "Xaponés"
 #define OPTION_VAL_ENGLISH_AST "Inglés"
 #define OPTION_VAL_GERMAN_AST "Alemán"
@@ -2221,21 +2221,21 @@ struct retro_core_options_v2 options_ar = {
 #define CORE_OPTION_NAME_ENABLE_DSP_LABEL_AST "Activar el DSP"
 #define CORE_OPTION_NAME_ENABLE_DSP_INFO_0_AST "Activa la emulación del procesador de señal dixital d'audiu (DSP) de Dreamcast. Ameyora la precisión del soníu xeneráu mas aumenta los requirimientos de rindimientu."
 #define CORE_OPTION_NAME_ALLOW_SERVICE_BUTTONS_LABEL_AST NULL
-#define CORE_OPTION_NAME_ALLOW_SERVICE_BUTTONS_INFO_0_AST NULL
-#define CORE_OPTION_NAME_FORCE_FREEPLAY_LABEL_AST NULL
-#define CORE_OPTION_NAME_FORCE_FREEPLAY_INFO_0_AST NULL
-#define CORE_OPTION_NAME_COIN_LIMIT_LABEL_AST NULL
-#define CORE_OPTION_NAME_COIN_LIMIT_INFO_0_AST NULL
-#define CORE_OPTION_NAME_EMULATE_BBA_LABEL_AST NULL
-#define CORE_OPTION_NAME_EMULATE_BBA_INFO_0_AST NULL
-#define CORE_OPTION_NAME_UPNP_LABEL_AST NULL
-#define CORE_OPTION_NAME_UPNP_INFO_0_AST NULL
-#define CORE_OPTION_NAME_DCNET_LABEL_AST NULL
-#define CORE_OPTION_NAME_DCNET_INFO_0_AST NULL
+#define CORE_OPTION_NAME_ALLOW_SERVICE_BUTTONS_INFO_0_AST "Activa'l botón SERVICE de los xuegos arcade p'acceder a la configuración de la máquina"
+#define CORE_OPTION_NAME_FORCE_FREEPLAY_LABEL_AST "Xuegos de NAOMI gratuitos"
+#define CORE_OPTION_NAME_FORCE_FREEPLAY_INFO_0_AST "Modifica la configuración de monedes de los xuegos pa que seyan gratuitos."
+#define CORE_OPTION_NAME_COIN_LIMIT_LABEL_AST "Llende de monedes"
+#define CORE_OPTION_NAME_COIN_LIMIT_INFO_0_AST "Desactiva l'inxertu de monedes dempués de la llende definida."
+#define CORE_OPTION_NAME_EMULATE_BBA_LABEL_AST "Emulación del adautador de banda ampla"
+#define CORE_OPTION_NAME_EMULATE_BBA_INFO_0_AST "Emula l'adautador ethernet de banda ampla en cuentes del módem (ye obligatorio reaniciar)"
+#define CORE_OPTION_NAME_UPNP_LABEL_AST "Activar UPnP"
+#define CORE_OPTION_NAME_UPNP_INFO_0_AST "Usa UPnP pa configurar automáticamente'l router ya xugar en llinia."
+#define CORE_OPTION_NAME_DCNET_LABEL_AST "Usar DCNet"
+#define CORE_OPTION_NAME_DCNET_INFO_0_AST "Usa'l serviciu na ñube de DCNet pa l'accesu a internet de Dreamcast."
 #define CORE_OPTION_NAME_INTERNAL_RESOLUTION_LABEL_AST "Resolución interna"
 #define CORE_OPTION_NAME_INTERNAL_RESOLUTION_INFO_0_AST "Modifica la resolución de la renderización."
 #define OPTION_VAL_320X240_AST NULL
-#define OPTION_VAL_640X480_AST NULL
+#define OPTION_VAL_640X480_AST "640x480 (resolución nativa)"
 #define OPTION_VAL_800X600_AST "800x600 (x1,25)"
 #define OPTION_VAL_960X720_AST "960x720 (x1,5)"
 #define OPTION_VAL_1024X768_AST "1024x768 (x1,6)"
@@ -2304,7 +2304,7 @@ struct retro_core_options_v2 options_ar = {
 #define OPTION_VAL_2_AST NULL
 #define CORE_OPTION_NAME_DELAY_FRAME_SWAPPING_LABEL_AST NULL
 #define CORE_OPTION_NAME_DELAY_FRAME_SWAPPING_INFO_0_AST NULL
-#define CORE_OPTION_NAME_DETECT_VSYNC_SWAP_INTERVAL_LABEL_AST NULL
+#define CORE_OPTION_NAME_DETECT_VSYNC_SWAP_INTERVAL_LABEL_AST "Detectar cambeos na velocidá de los fotogrames"
 #define CORE_OPTION_NAME_DETECT_VSYNC_SWAP_INTERVAL_INFO_0_AST NULL
 #define CORE_OPTION_NAME_PVR2_FILTERING_LABEL_AST NULL
 #define CORE_OPTION_NAME_PVR2_FILTERING_INFO_0_AST NULL
@@ -2388,7 +2388,7 @@ struct retro_core_options_v2 options_ar = {
 #define CORE_OPTION_NAME_DUMP_TEXTURES_INFO_0_AST NULL
 #define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_LABEL_AST NULL
 #define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_INFO_0_AST NULL
-#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_LABEL_AST NULL
+#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_LABEL_AST "Volquiar les testures sustituyíes"
 #define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_INFO_0_AST NULL
 #define CORE_OPTION_NAME_ANALOG_STICK_DEADZONE_LABEL_AST NULL
 #define CORE_OPTION_NAME_ANALOG_STICK_DEADZONE_INFO_0_AST NULL
@@ -2436,7 +2436,7 @@ struct retro_core_options_v2 options_ar = {
 #define OPTION_VAL_300_O50_AST NULL
 #define CORE_OPTION_NAME_LIGHTGUN1_CROSSHAIR_LABEL_AST NULL
 #define OPTION_VAL_WHITE_AST "Blancu"
-#define OPTION_VAL_RED_AST "Coloráu"
+#define OPTION_VAL_RED_AST "Bermeyu"
 #define OPTION_VAL_GREEN_AST "Verde"
 #define OPTION_VAL_BLUE_AST "Azul"
 #define CORE_OPTION_NAME_LIGHTGUN2_CROSSHAIR_LABEL_AST NULL
@@ -2470,7 +2470,7 @@ struct retro_core_options_v2 options_ar = {
 #define CORE_OPTION_NAME_VMU_SOUND_LABEL_AST NULL
 #define CORE_OPTION_NAME_VMU_SOUND_LABEL_CAT_AST "Soníos de la VMU"
 #define CORE_OPTION_NAME_VMU_SOUND_INFO_0_AST "Cuando s'activa esta opción, reprodúcense los pitíos de la VMU."
-#define CORE_OPTION_NAME_LINKED_VMU_STORAGE_LABEL_AST NULL
+#define CORE_OPTION_NAME_LINKED_VMU_STORAGE_LABEL_AST "Almacenamientu VMU de DreamPotato"
 #define CORE_OPTION_NAME_LINKED_VMU_STORAGE_INFO_0_AST NULL
 #define CORE_OPTION_NAME_SHOW_VMU_SCREEN_SETTINGS_LABEL_AST NULL
 #define CORE_OPTION_NAME_SHOW_VMU_SCREEN_SETTINGS_LABEL_CAT_AST NULL
@@ -2503,7 +2503,7 @@ struct retro_core_options_v2 options_ar = {
 #define OPTION_VAL_LIGHT_GREEN_2_17_AST "Verde claro (2)"
 #define OPTION_VAL_LIGHT_GREEN_3_18_AST "Verde claro (3)"
 #define OPTION_VAL_LIGHT_CYAN_2_19_AST "Cianu claro (2)"
-#define OPTION_VAL_LIGHT_RED_2_20_AST "Coloráu claro (2)"
+#define OPTION_VAL_LIGHT_RED_2_20_AST "Bermeyu claro (2)"
 #define OPTION_VAL_MAGENTA_21_AST "Maxenta"
 #define OPTION_VAL_LIGHT_PURPLE_3_22_AST "Moráu claro (3)"
 #define OPTION_VAL_LIGHT_ORANGE_23_AST "Naranxa claro"
@@ -42711,12 +42711,12 @@ struct retro_core_options_v2 options_gl = {
 #define CATEGORY_EXPANSIONS_INFO_0_HE NULL
 #define CATEGORY_VMU_LABEL_HE NULL
 #define CATEGORY_VMU_INFO_0_HE NULL
-#define CORE_OPTION_NAME_REGION_LABEL_HE NULL
+#define CORE_OPTION_NAME_REGION_LABEL_HE "אזור"
 #define OPTION_VAL_JAPAN_HE NULL
 #define OPTION_VAL_USA_HE NULL
 #define OPTION_VAL_EUROPE_HE NULL
-#define OPTION_VAL_DEFAULT_HE NULL
-#define CORE_OPTION_NAME_LANGUAGE_LABEL_HE NULL
+#define OPTION_VAL_DEFAULT_HE "ברירת מחדל"
+#define CORE_OPTION_NAME_LANGUAGE_LABEL_HE "שפה"
 #define CORE_OPTION_NAME_LANGUAGE_INFO_0_HE NULL
 #define OPTION_VAL_JAPANESE_HE NULL
 #define OPTION_VAL_ENGLISH_HE NULL
@@ -42779,7 +42779,7 @@ struct retro_core_options_v2 options_gl = {
 #define OPTION_VAL_PAL_HE NULL
 #define OPTION_VAL_PAL_N_HE NULL
 #define OPTION_VAL_PAL_M_HE NULL
-#define CORE_OPTION_NAME_SCREEN_ROTATION_LABEL_HE NULL
+#define CORE_OPTION_NAME_SCREEN_ROTATION_LABEL_HE "כיוון מסך"
 #define OPTION_VAL_HORIZONTAL_HE NULL
 #define OPTION_VAL_VERTICAL_HE NULL
 #define CORE_OPTION_NAME_ALPHA_SORTING_LABEL_HE NULL
@@ -42833,7 +42833,7 @@ struct retro_core_options_v2 options_gl = {
 #define CORE_OPTION_NAME_VBLANK_PACING_INFO_0_HE NULL
 #define CORE_OPTION_NAME_AUTO_SKIP_FRAME_LABEL_HE NULL
 #define CORE_OPTION_NAME_AUTO_SKIP_FRAME_INFO_0_HE NULL
-#define OPTION_VAL_SOME_HE NULL
+#define OPTION_VAL_SOME_HE "רגיל"
 #define OPTION_VAL_MORE_HE NULL
 #define CORE_OPTION_NAME_FRAME_SKIPPING_LABEL_HE NULL
 #define CORE_OPTION_NAME_FRAME_SKIPPING_INFO_0_HE NULL
@@ -42944,9 +42944,9 @@ struct retro_core_options_v2 options_gl = {
 #define OPTION_VAL_300_O50_HE NULL
 #define CORE_OPTION_NAME_LIGHTGUN1_CROSSHAIR_LABEL_HE NULL
 #define OPTION_VAL_WHITE_HE NULL
-#define OPTION_VAL_RED_HE NULL
-#define OPTION_VAL_GREEN_HE NULL
-#define OPTION_VAL_BLUE_HE NULL
+#define OPTION_VAL_RED_HE "אדום"
+#define OPTION_VAL_GREEN_HE "ירוק"
+#define OPTION_VAL_BLUE_HE "כחול"
 #define CORE_OPTION_NAME_LIGHTGUN2_CROSSHAIR_LABEL_HE NULL
 #define CORE_OPTION_NAME_LIGHTGUN3_CROSSHAIR_LABEL_HE NULL
 #define CORE_OPTION_NAME_LIGHTGUN4_CROSSHAIR_LABEL_HE NULL
@@ -42955,7 +42955,7 @@ struct retro_core_options_v2 options_gl = {
 #define OPTION_VAL_VMU_HE NULL
 #define OPTION_VAL_PURUPURU_HE NULL
 #define OPTION_VAL_DREAMPOTATO_HE NULL
-#define OPTION_VAL_NONE_HE NULL
+#define OPTION_VAL_NONE_HE "ללא"
 #define CORE_OPTION_NAME_DEVICE_PORT1_SLOT2_LABEL_HE NULL
 #define CORE_OPTION_NAME_DEVICE_PORT1_SLOT2_INFO_0_HE NULL
 #define CORE_OPTION_NAME_DEVICE_PORT2_SLOT1_LABEL_HE NULL
@@ -43005,7 +43005,7 @@ struct retro_core_options_v2 options_gl = {
 #define OPTION_VAL_LIGHT_CYAN_10_HE NULL
 #define OPTION_VAL_PURPLE_12_HE NULL
 #define OPTION_VAL_LIGHT_PURPLE_13_HE NULL
-#define OPTION_VAL_YELLOW_14_HE NULL
+#define OPTION_VAL_YELLOW_14_HE "צהוב"
 #define OPTION_VAL_GRAY_15_HE NULL
 #define OPTION_VAL_LIGHT_PURPLE_2_16_HE NULL
 #define OPTION_VAL_LIGHT_GREEN_2_17_HE NULL
@@ -89608,7 +89608,7 @@ struct retro_core_options_v2 options_val = {
 #define CATEGORY_PERFORMANCE_LABEL_VN "Hiệu năng"
 #define CATEGORY_PERFORMANCE_INFO_0_VN "Cấu hình Dựng hình đa luồng và bỏ khung hình."
 #define CATEGORY_HACKS_LABEL_VN "Thủ thuật giả lập"
-#define CATEGORY_HACKS_INFO_0_VN "Cấu hình chế độ màn hình rộng, tốc độ tải GD-ROM và thay thế Kết cấu."
+#define CATEGORY_HACKS_INFO_0_VN "Cấu hình chế độ màn hình rộng, tốc độ tải GD-ROM và thay thế họa tiết."
 #define CATEGORY_INPUT_LABEL_VN "Đều khiển"
 #define CATEGORY_INPUT_INFO_0_VN "Cấu hình tay cầm và Súng quang."
 #define CATEGORY_EXPANSIONS_LABEL_VN "Khe mở rộng tay cầm"
@@ -89701,17 +89701,17 @@ struct retro_core_options_v2 options_val = {
 #define CORE_OPTION_NAME_OIT_LAYERS_INFO_0_VN "Giá trị cao hơn có thể cần cho các cảnh phức tạp."
 #define CORE_OPTION_NAME_EMULATE_FRAMEBUFFER_LABEL_VN "Mô phỏng toàn bộ framebuffer"
 #define CORE_OPTION_NAME_EMULATE_FRAMEBUFFER_INFO_0_VN "Bật mô phỏng toàn bộ framebuffer trong VRAM. Điều này hữu ích cho các trò chơi đọc hoặc ghi trực tiếp framebuffer trong VRAM. Khi bật, độ phân giải nội bộ bị ép ở 640x480 và hiệu năng có thể bị ảnh hưởng nghiêm trọng."
-#define CORE_OPTION_NAME_ENABLE_RTTB_LABEL_VN "Bật bộ đệm RTT (Render To Kết cấu)"
-#define CORE_OPTION_NAME_ENABLE_RTTB_INFO_0_VN "Sao chép các Kết cấu đã Dựng hình từ GPU trở lại VRAM. Tùy chọn này thường được bật cho các trò chơi yêu cầu. Khi bật, việc tăng cường độ phân giải Kết cấu bị vô hiệu và hiệu năng có thể bị ảnh hưởng."
+#define CORE_OPTION_NAME_ENABLE_RTTB_LABEL_VN "Bật bộ đệm RTT (Render To họa tiết)"
+#define CORE_OPTION_NAME_ENABLE_RTTB_INFO_0_VN "Sao chép các họa tiết đã Dựng hình từ GPU trở lại VRAM. Tùy chọn này thường được bật cho các trò chơi yêu cầu. Khi bật, việc tăng cường độ phân giải họa tiết bị vô hiệu và hiệu năng có thể bị ảnh hưởng."
 #define CORE_OPTION_NAME_MIPMAPPING_LABEL_VN NULL
-#define CORE_OPTION_NAME_MIPMAPPING_INFO_0_VN "Khi bật, Kết cấu sẽ sử dụng phiên bản nhỏ hơn của chính nó khi xuất hiện ở xa hơn, có thể tăng hiệu năng và giảm hiện tượng nhấp nháy."
+#define CORE_OPTION_NAME_MIPMAPPING_INFO_0_VN "Khi bật, họa tiết sẽ sử dụng phiên bản nhỏ hơn của chính nó khi xuất hiện ở xa hơn, có thể tăng hiệu năng và giảm hiện tượng nhấp nháy."
 #define CORE_OPTION_NAME_FOG_LABEL_VN "Hiệu ứng sương mù"
 #define CORE_OPTION_NAME_VOLUME_MODIFIER_ENABLE_LABEL_VN "Điều chỉnh âm lượng"
 #define CORE_OPTION_NAME_VOLUME_MODIFIER_ENABLE_INFO_0_VN "Một tính năng của GPU Dreamcast, thường được các trò chơi sử dụng để vẽ bóng của các đối tượng. Thông thường nên bật tính năng này — ảnh hưởng đến hiệu năng thường rất ít hoặc hầu như không đáng kể."
 #define CORE_OPTION_NAME_ANISOTROPIC_FILTERING_LABEL_VN "Lọc dị hướng"
-#define CORE_OPTION_NAME_ANISOTROPIC_FILTERING_INFO_0_VN "Cải thiện chất lượng Kết cấu trên các bề mặt ở góc nhìn xiên so với camera. Giá trị cao hơn sẽ đòi hỏi GPU nhiều hơn. Thay đổi thiết lập này chỉ có hiệu lực sau khi khởi động lại."
-#define CORE_OPTION_NAME_TEXTURE_FILTERING_LABEL_VN "Lọc kết cấu"
-#define CORE_OPTION_NAME_TEXTURE_FILTERING_INFO_0_VN "Chọn chế độ lọc kết cấu. Có thể dùng tùy chọn này để áp dụng một chế độ lọc kết cấu nhất định cho tất cả kết cấu, giúp hình ảnh sắc nét hơn (hoặc mượt mà hơn) so với chế độ Mặc định. Các chế độ khác Mặc định có thể gây ra nhiều lỗi hiển thị khác nhau. Thay đổi thiết lập này chỉ có hiệu lực sau khi khởi động lại."
+#define CORE_OPTION_NAME_ANISOTROPIC_FILTERING_INFO_0_VN "Cải thiện chất lượng họa tiết trên các bề mặt ở góc nhìn xiên so với camera. Giá trị cao hơn sẽ đòi hỏi GPU nhiều hơn. Thay đổi thiết lập này chỉ có hiệu lực sau khi khởi động lại."
+#define CORE_OPTION_NAME_TEXTURE_FILTERING_LABEL_VN "Lọc họa tiết"
+#define CORE_OPTION_NAME_TEXTURE_FILTERING_INFO_0_VN "Chọn chế độ lọc họa tiết. Có thể dùng tùy chọn này để áp dụng một chế độ lọc họa tiết nhất định cho tất cả họa tiết, giúp hình ảnh sắc nét hơn (hoặc mượt mà hơn) so với chế độ Mặc định. Các chế độ khác Mặc định có thể gây ra nhiều lỗi hiển thị khác nhau. Thay đổi thiết lập này chỉ có hiệu lực sau khi khởi động lại."
 #define OPTION_VAL_1_VN "Ép dùng Nearest-Neighbor"
 #define OPTION_VAL_2_VN "Ép dùng Linear"
 #define CORE_OPTION_NAME_DELAY_FRAME_SWAPPING_LABEL_VN "Độ trễ đổi khung hình"
@@ -89720,15 +89720,15 @@ struct retro_core_options_v2 options_val = {
 #define CORE_OPTION_NAME_DETECT_VSYNC_SWAP_INTERVAL_INFO_0_VN "Thông báo cho giao diện khi tốc độ khung hình thay đổi (ví dụ từ 60 fps xuống 30 fps). Cải thiện nhịp khung hình trong game chạy cố định 30 fps hoặc 20 fps, nhưng nên tắt cho các game có tốc độ khung hình không cố định (ví dụ Ecco the Dolphin, Unreal Tournament). Lưu ý: không khả dụng khi 'Bỏ qua khung hình tự động' bật."
 #define CORE_OPTION_NAME_PVR2_FILTERING_LABEL_VN "Bộ lọc hậu xử lý PowerVR2"
 #define CORE_OPTION_NAME_PVR2_FILTERING_INFO_0_VN "Hậu xử lý hình ảnh đã render để mô phỏng các hiệu ứng đặc trưng của GPU PowerVR2 và tín hiệu video analog."
-#define CORE_OPTION_NAME_TEXUPSCALE_LABEL_VN "Phóng to kết cấu (xBRZ)"
+#define CORE_OPTION_NAME_TEXUPSCALE_LABEL_VN "Phóng to họa tiết (xBRZ)"
 #define CORE_OPTION_NAME_TEXUPSCALE_INFO_0_VN "Cải thiện đồ họa 2D vẽ tay dạng pixel. Chỉ nên dùng cho các game 2D pixel."
 #define OPTION_VAL_2_O27_VN NULL
 #define OPTION_VAL_4_VN NULL
 #define OPTION_VAL_6_VN NULL
-#define CORE_OPTION_NAME_TEXUPSCALE_MAX_FILTERED_TEXTURE_SIZE_LABEL_VN "Kích thước tối đa khi phóng to kết cấu đã lọc"
-#define CORE_OPTION_NAME_TEXUPSCALE_MAX_FILTERED_TEXTURE_SIZE_INFO_0_VN "Chọn giá trị kích thước tối đa của Kết cấu khi tăng độ phân giải.Nếu kích thước Kết cấu lớn hơn giá trị chọn, nó sẽ không được tăng."
+#define CORE_OPTION_NAME_TEXUPSCALE_MAX_FILTERED_TEXTURE_SIZE_LABEL_VN "Kích thước tối đa khi phóng to họa tiết đã lọc"
+#define CORE_OPTION_NAME_TEXUPSCALE_MAX_FILTERED_TEXTURE_SIZE_INFO_0_VN "Chọn giá trị kích thước tối đa của họa tiết khi tăng độ phân giải.Nếu kích thước họa tiết lớn hơn giá trị chọn, nó sẽ không được tăng."
 #define CORE_OPTION_NAME_NATIVE_DEPTH_INTERPOLATION_LABEL_VN "Nội suy độ sâu gốc"
-#define CORE_OPTION_NAME_NATIVE_DEPTH_INTERPOLATION_INFO_0_VN "Giúp giảm lỗi Kết cấu và vấn đề độ sâu trên GPU AMD. Cũng có thể hỗ trợ GPU Intel trong một số trường hợp."
+#define CORE_OPTION_NAME_NATIVE_DEPTH_INTERPOLATION_INFO_0_VN "Giúp giảm lỗi họa tiết và vấn đề độ sâu trên GPU AMD. Cũng có thể hỗ trợ GPU Intel trong một số trường hợp."
 #define CORE_OPTION_NAME_FIX_UPSCALE_BLEEDING_EDGE_LABEL_VN "Khắc phục tràn màu khi tăng độ phân giải"
 #define CORE_OPTION_NAME_FIX_UPSCALE_BLEEDING_EDGE_INFO_0_VN "Giúp xử lý tình trạng tràn màu khi tăng độ phân giải.Tắt tính năng này có thể giúp nếu pixel bị méo khi tăng độ phân giải trong game 2D (MVC2, CVS, KOF…)"
 #define CORE_OPTION_NAME_THREADED_RENDERING_LABEL_VN "Dựng hình đa luồng"
@@ -89792,16 +89792,16 @@ struct retro_core_options_v2 options_val = {
 #define OPTION_VAL_480_VN NULL
 #define OPTION_VAL_490_VN NULL
 #define OPTION_VAL_500_VN NULL
-#define CORE_OPTION_NAME_CUSTOM_TEXTURES_LABEL_VN "Tải kết cấu tùy chỉnh"
-#define CORE_OPTION_NAME_CUSTOM_TEXTURES_INFO_0_VN "Tải các Kết cấu tùy chỉnh từ thư mục 'system/dc/Kết cấus/<game-id>/'."
-#define CORE_OPTION_NAME_PRELOAD_CUSTOM_TEXTURES_LABEL_VN "Tải trước kết cấu tùy chỉnh"
-#define CORE_OPTION_NAME_PRELOAD_CUSTOM_TEXTURES_INFO_0_VN "Nạp sẵn các kết cấu tùy chỉnh ngay khi game bắt đầu. Có thể giúp tăng hiệu năng nhưng sẽ sử dụng nhiều bộ nhớ hơn."
-#define CORE_OPTION_NAME_DUMP_TEXTURES_LABEL_VN "Xuất kết cấu"
-#define CORE_OPTION_NAME_DUMP_TEXTURES_INFO_0_VN "Mỗi khi trò chơi sử dụng một kết cấu mới, nó sẽ được lưu dưới dạng tệp .png trong thư mục 'system/dc/texdump/<game-id>/'."
-#define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_LABEL_VN "Bỏ qua video và kết cấu động"
-#define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_INFO_0_VN "Bỏ qua việc trích xuất video (YUV) và các kết cấu đã được cập nhật."
-#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_LABEL_VN "Xuất Kết cấu Đã Thay Thế"
-#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_INFO_0_VN "Luôn xuất các Kết cấu đã được thay thế bằng Kết cấu tùy chỉnh."
+#define CORE_OPTION_NAME_CUSTOM_TEXTURES_LABEL_VN "Tải họa tiết tùy chỉnh"
+#define CORE_OPTION_NAME_CUSTOM_TEXTURES_INFO_0_VN "Tải các họa tiết tùy chỉnh từ thư mục 'system/dc/họa tiếts/<game-id>/'."
+#define CORE_OPTION_NAME_PRELOAD_CUSTOM_TEXTURES_LABEL_VN "Tải trước họa tiết tùy chỉnh"
+#define CORE_OPTION_NAME_PRELOAD_CUSTOM_TEXTURES_INFO_0_VN "Nạp sẵn các họa tiết tùy chỉnh ngay khi game bắt đầu. Có thể giúp tăng hiệu năng nhưng sẽ sử dụng nhiều bộ nhớ hơn."
+#define CORE_OPTION_NAME_DUMP_TEXTURES_LABEL_VN "Xuất họa tiết"
+#define CORE_OPTION_NAME_DUMP_TEXTURES_INFO_0_VN "Mỗi khi trò chơi sử dụng một họa tiết mới, nó sẽ được lưu dưới dạng tệp .png trong thư mục 'system/dc/texdump/<game-id>/'."
+#define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_LABEL_VN "Bỏ qua video và họa tiết động"
+#define CORE_OPTION_NAME_DUMP_UNIQUE_TEXTURES_INFO_0_VN "Bỏ qua việc trích xuất video (YUV) và các họa tiết đã được cập nhật."
+#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_LABEL_VN "Xuất họa tiết đã thay thế"
+#define CORE_OPTION_NAME_DUMP_REPLACED_TEXTURES_INFO_0_VN "Luôn xuất các họa tiết đã được thay thế bằng họa tiết tùy chỉnh."
 #define CORE_OPTION_NAME_ANALOG_STICK_DEADZONE_LABEL_VN "Vùng chết của Analog"
 #define CORE_OPTION_NAME_ANALOG_STICK_DEADZONE_INFO_0_VN "Chọn mức độ di chuyển cần thiết của Analog trước khi nó bắt đầu được xử lý."
 #define OPTION_VAL_0_VN NULL

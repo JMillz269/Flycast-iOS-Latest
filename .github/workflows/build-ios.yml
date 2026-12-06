@@ -16,6 +16,13 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      # Same version scheme as upstream's CI artifacts (e.g. v2.6-12)
+      - name: Get git version
+        run: |
+          version=`git describe --tags --always | cut -d- -f1,2`
+          echo "FLYCAST_VERSION=$version" >> $GITHUB_ENV
+        shell: bash
+
       # Prefer Xcode 16.x if the runner has several; otherwise keep the default.
       - name: Select Xcode
         run: |
@@ -71,10 +78,10 @@ jobs:
           IPA=$(find build-ios -name "Flycast.ipa" | head -n 1)
           if [ -z "$IPA" ]; then echo "Flycast.ipa not found"; find build-ios -name "*.app" -o -name "*.ipa"; exit 1; fi
           mkdir -p artifact
-          cp "$IPA" artifact/Flycast-Release.ipa
+          cp "$IPA" "artifact/Flycast-iOS-${FLYCAST_VERSION}.ipa"
           ls -lh artifact
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Flycast-iOS-Release
-          path: artifact/Flycast-Release.ipa
+          name: Flycast-iOS-${{ env.FLYCAST_VERSION }}
+          path: artifact/Flycast-iOS-${{ env.FLYCAST_VERSION }}.ipa

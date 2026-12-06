@@ -812,7 +812,7 @@ bool checkTryDebug()
 /*
 - (void)pickIosFile
 {
-	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.flyinghead.flycast.disk-image", @"com.pkware.zip-archive"] inMode:UIDocumentPickerModeOpen];
+	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"com.flyinghead.flycast.disk-image", @"com.pkware.zip-archive", @"org.7-zip.7-zip-archive"] inMode:UIDocumentPickerModeOpen];
 	picker.delegate = self;
 	picker.allowsMultipleSelection = true;
 	

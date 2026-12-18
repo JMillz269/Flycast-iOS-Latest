@@ -35,6 +35,7 @@ bool initShaders()
 		quadLibrary = nil;
 		return false;
 	}
+	NOTICE_LOG(RENDERER, "Metal: MSL library compiled, function specialization OK");
 	return true;
 }
 

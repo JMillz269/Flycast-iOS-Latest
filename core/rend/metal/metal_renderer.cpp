@@ -20,7 +20,9 @@
 class MetalRenderer final : public Renderer
 {
 public:
-	bool Init() override {
+	bool Init() override
+	{
+		NOTICE_LOG(RENDERER, "MetalRenderer::Init");
 		return metal::initShaders();
 	}
 
@@ -62,6 +64,10 @@ public:
 		// Distinct dark purple so it is obvious the Metal backend is presenting while the game pass is not ported yet
 		if (!metal::beginGameFrame(0.08, 0.0, 0.15, 1.0))
 			return false;
+		if (!presentLogged) {
+			NOTICE_LOG(RENDERER, "MetalRenderer: first game frame presented");
+			presentLogged = true;
+		}
 		gui_draw_osd();
 		imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
 		return true;
@@ -69,6 +75,7 @@ public:
 
 private:
 	rend_context *rendContext = nullptr;
+	bool presentLogged = false;
 };
 
 Renderer *rend_Metal() {

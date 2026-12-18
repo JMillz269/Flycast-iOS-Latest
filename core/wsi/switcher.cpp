@@ -39,6 +39,7 @@ void initRenderApi(void *window, void *display)
 #ifdef USE_METAL
 	if (isMetal(config::RendererType))
 	{
+		NOTICE_LOG(RENDERER, "initRenderApi: creating the Metal context");
 		try {
 			createMetalContext(window, display);
 			return;

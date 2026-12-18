@@ -49,10 +49,13 @@ MetalContext::MetalContext(void *window) : GraphicsContext(window)
 
 	updateSize();
 
-	INFO_LOG(RENDERER, "Metal device: %s, drawable %d x %d", [device.name UTF8String], width, height);
+	NOTICE_LOG(RENDERER, "Metal context created: device %s, drawable %d x %d (layer %.0f x %.0f, display %d x %d)",
+			[device.name UTF8String], width, height, layer.drawableSize.width, layer.drawableSize.height,
+			settings.display.width, settings.display.height);
 
 	imguiDriver.reset();
 	imguiDriver = std::unique_ptr<ImGuiDriver>(new MetalDriver());
+	NOTICE_LOG(RENDERER, "Metal ImGui driver ready");
 }
 
 MetalContext::~MetalContext()
@@ -77,7 +80,17 @@ std::string MetalContext::getDriverVersion() {
 void MetalContext::updateSize()
 {
 	CGSize size = layer.drawableSize;
-	if (size.width > 0 && size.height > 0)
+	// A CAMetalLayer that hasn't been laid out yet (empty bounds, e.g. its view was just re-added to the
+	// hierarchy) reports 1 x 1. Never feed that to the display size: keep the native size and size the layer ourselves.
+	if (size.width <= 1 || size.height <= 1)
+	{
+		if (settings.display.width > 1 && settings.display.height > 1)
+		{
+			layer.drawableSize = CGSizeMake(settings.display.width, settings.display.height);
+			size = layer.drawableSize;
+		}
+	}
+	if (size.width > 1 && size.height > 1)
 	{
 		width = (int)size.width;
 		height = (int)size.height;
@@ -99,7 +112,14 @@ bool MetalContext::beginFrame()
 	@autoreleasepool {
 		drawable = [layer nextDrawable];
 		if (drawable == nil)
+		{
+			static bool logged;
+			if (!logged) {
+				WARN_LOG(RENDERER, "Metal: nextDrawable returned nil (layer %.0f x %.0f)", layer.drawableSize.width, layer.drawableSize.height);
+				logged = true;
+			}
 			return false;
+		}
 		commandBuffer = [queue commandBuffer];
 		if (commandBuffer == nil) {
 			drawable = nil;

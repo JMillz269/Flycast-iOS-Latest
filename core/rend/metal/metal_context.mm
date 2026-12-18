@@ -110,7 +110,12 @@ bool MetalContext::beginFrame()
 		return true;
 	updateSize();
 	@autoreleasepool {
+		const CFTimeInterval waitStart = CACurrentMediaTime();
 		drawable = [layer nextDrawable];
+		const double waitMs = (CACurrentMediaTime() - waitStart) * 1000.0;
+		statWaitMs += waitMs;
+		if (waitMs > statMaxWaitMs)
+			statMaxWaitMs = waitMs;
 		if (drawable == nil)
 		{
 			static bool logged;
@@ -158,4 +163,21 @@ void MetalContext::present()
 	[commandBuffer commit];
 	commandBuffer = nil;
 	drawable = nil;
+	// don't keep the drawable's texture alive until the next frame: it holds the drawable back from the pool
+	passDescriptor.colorAttachments[0].texture = nil;
+	const double now = CACurrentMediaTime() * 1000.0;
+	if (statPresents == 0)
+		statFirstPresent = now;
+	statLastPresent = now;
+	statPresents++;
+}
+
+void MetalContext::takeStats(double& drawableWaitMs, double& maxWaitMs, int& presents, double& wallMs)
+{
+	drawableWaitMs = statWaitMs;
+	maxWaitMs = statMaxWaitMs;
+	presents = statPresents;
+	wallMs = statPresents > 1 ? statLastPresent - statFirstPresent : 0;
+	statWaitMs = statMaxWaitMs = 0;
+	statPresents = 0;
 }

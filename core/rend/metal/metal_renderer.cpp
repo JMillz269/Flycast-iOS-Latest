@@ -498,6 +498,15 @@ public:
 	{
 		if (clearLastFrame)
 			return false;
+		const auto presentStart = std::chrono::steady_clock::now();
+		const bool ok = doPresent();
+		metal::notePresentTime(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - presentStart).count());
+		return ok;
+	}
+
+private:
+	bool doPresent()
+	{
 		if (!metal::beginScreenPass())
 			return false;
 
@@ -553,7 +562,6 @@ public:
 		return true;
 	}
 
-private:
 	void checkFogTexture()
 	{
 		if (fogTexture == nullptr)

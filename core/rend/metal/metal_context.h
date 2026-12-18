@@ -63,6 +63,9 @@ public:
 	void present();
 
 	int getWidth() const { return width; }
+	// Frame pacing statistics since the last call: time blocked in nextDrawable, drawables presented,
+	// longest wait, and wall time between the first and last present
+	void takeStats(double& drawableWaitMs, double& maxWaitMs, int& presents, double& wallMs);
 	int getHeight() const { return height; }
 
 private:
@@ -78,4 +81,9 @@ private:
 	MTLRenderPassDescriptor *passDescriptor = nil;
 	int width = 0;
 	int height = 0;
+	double statWaitMs = 0;
+	double statMaxWaitMs = 0;
+	int statPresents = 0;
+	double statFirstPresent = 0;
+	double statLastPresent = 0;
 };

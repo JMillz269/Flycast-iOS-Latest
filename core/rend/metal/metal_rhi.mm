@@ -43,6 +43,8 @@ struct State
 	std::chrono::steady_clock::time_point frameStart;
 	double encodeMs = 0;
 	double processMs = 0;
+	double presentMs = 0;
+	std::chrono::steady_clock::time_point statStart = std::chrono::steady_clock::now();
 	std::atomic<double> gpuMs{0};
 	std::atomic<int> gpuFrames{0};
 	int frames = 0;
@@ -378,6 +380,12 @@ void noteProcessTime(double milliseconds)
 		g->processMs += milliseconds;
 }
 
+void notePresentTime(double milliseconds)
+{
+	if (g != nullptr)
+		g->presentMs += milliseconds;
+}
+
 static void flushMipmaps()
 {
 	MetalContext *ctx = MetalContext::Instance();
@@ -472,12 +480,20 @@ void endGameFrame()
 		g->encodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g->frameStart).count();
 		if (++g->frames >= kStatFrames)
 		{
+			const auto now = std::chrono::steady_clock::now();
+			const double wallS = std::chrono::duration<double>(now - g->statStart).count();
+			g->statStart = now;
+			double waitMs = 0, maxWaitMs = 0, presentWallMs = 0;
+			int presents = 0;
+			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			NOTICE_LOG(RENDERER, "Metal perf (%d frames): process %.2f ms, encode %.2f ms, GPU %.2f ms (%d frames timed), %.0f draws, %d texture uploads, %d mipmapped, %d new pipelines, target %dx%d",
-					g->frames, g->processMs / g->frames, g->encodeMs / g->frames, g->gpuMs.load() / gf, g->gpuFrames.load(),
+			NOTICE_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, target %dx%d",
+					g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
+					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
+					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
 					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->gameWidth, g->gameHeight);
 			g->frames = g->draws = g->textureUploads = g->mipmapTextures = g->newPipelines = 0;
-			g->encodeMs = g->processMs = 0;
+			g->encodeMs = g->processMs = g->presentMs = 0;
 			g->gpuMs = 0;
 			g->gpuFrames = 0;
 		}

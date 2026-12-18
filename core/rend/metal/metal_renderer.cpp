@@ -39,14 +39,14 @@ static_assert(sizeof(Vertex) == metal::kVertexStride, "Vertex layout changed, up
 // Textures
 // ---------------------------------------------------------------------------------------------
 
-class Texture final : public BaseTextureCacheData
+class MetalTexture final : public BaseTextureCacheData
 {
 public:
-	Texture(TSP tsp = {}, TCW tcw = {}, int area = 0) : BaseTextureCacheData(tsp, tcw, area) {}
-	Texture(Texture&& other) : BaseTextureCacheData(std::move(other)) {
+	MetalTexture(TSP tsp = {}, TCW tcw = {}, int area = 0) : BaseTextureCacheData(tsp, tcw, area) {}
+	MetalTexture(MetalTexture&& other) : BaseTextureCacheData(std::move(other)) {
 		std::swap(handle, other.handle);
 	}
-	~Texture() override {
+	~MetalTexture() override {
 		metal::releaseHandle(handle);
 	}
 
@@ -69,7 +69,7 @@ private:
 	metal::Handle handle = nullptr;
 };
 
-void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
+void MetalTexture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
 {
 	if (width <= 0 || height <= 0 || data == nullptr)
 		return;
@@ -148,11 +148,11 @@ void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped,
 	handle = newHandle;
 }
 
-class TextureCache final : public BaseTextureCache<Texture>
+class MetalTextureCache final : public BaseTextureCache<MetalTexture>
 {
 public:
-	TextureCache() {
-		Texture::SetDirectXColorOrder(false);
+	MetalTextureCache() {
+		MetalTexture::SetDirectXColorOrder(false);
 	}
 	void Cleanup() {
 		CollectCleanup();
@@ -364,7 +364,7 @@ private:
 			sd.clampV = tsp.ClampV;
 			sd.flipU = tsp.FlipU;
 			sd.flipV = tsp.FlipV;
-			const Texture *tex = static_cast<const Texture *>(poly.texture);
+			const MetalTexture *tex = static_cast<const MetalTexture *>(poly.texture);
 			metal::bindTexture(tex != nullptr ? tex->getHandle() : nullptr, sd);
 		}
 		metal::drawIndexed(first, count);
@@ -404,7 +404,7 @@ public:
 
 	BaseTextureCacheData *GetTexture(TSP tsp, TCW tcw, int area = 0) override
 	{
-		Texture *tf = textureCache.getTextureCacheData(tsp, tcw, area);
+		MetalTexture *tf = textureCache.getTextureCacheData(tsp, tcw, area);
 		//update if needed
 		if (tf->NeedsUpdate())
 		{
@@ -576,7 +576,7 @@ private:
 	}
 
 	rend_context *rendContext = nullptr;
-	TextureCache textureCache;
+	MetalTextureCache textureCache;
 	MetalDrawer drawer;
 	metal::Handle fogTexture = nullptr;
 	metal::Handle paletteTexture = nullptr;

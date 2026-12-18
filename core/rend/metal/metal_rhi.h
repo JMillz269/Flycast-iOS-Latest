@@ -113,6 +113,13 @@ void setState(const DrawState& state);
 void bindTexture(Handle texture, const SamplerDesc& sampler);
 void drawIndexed(uint32_t firstIndex, uint32_t indexCount);
 
+// Modifier volumes. The triangles (ModTriangle, 3 x float3 per triangle) are uploaded once per frame.
+enum class ModVolMode { Xor, Or, Inclusion, Exclusion };
+void uploadModVolGeometry(const void *triangles, size_t bytes);
+void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount);
+// Darkens the pixels left inside the volumes: draws indices [0, 4) of the main geometry (the background quad)
+void drawModVolFinal(float shadowAlpha);
+
 // Start (or continue) the drawable's render pass, clearing it to black. false if no drawable is available.
 bool beginScreenPass();
 

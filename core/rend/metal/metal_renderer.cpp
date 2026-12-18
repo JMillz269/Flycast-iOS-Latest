@@ -191,6 +191,8 @@ public:
 
 		metal::uploadGeometry(ctx->verts.data(), ctx->verts.size() * sizeof(Vertex),
 				ctx->idx.data(), ctx->idx.size() * sizeof(u32));
+		if (config::ModifierVolumes && !ctx->modtrig.empty())
+			metal::uploadModVolGeometry(ctx->modtrig.data(), ctx->modtrig.size() * sizeof(ModTriangle));
 		metal::setFrameUniforms(vtx, frag, fogTexture, paletteTexture);
 		metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
 
@@ -200,7 +202,7 @@ public:
 			const RenderPass& current = ctx->render_passes[i];
 			drawList(ListType_Opaque, false, ctx->global_param_op, previous.op_count, current.op_count);
 			drawList(ListType_Punch_Through, false, ctx->global_param_pt, previous.pt_count, current.pt_count);
-			// TODO modifier volumes (global_param_mvo)
+			drawModVols(previous.mvo_count, current.mvo_count - previous.mvo_count);
 			if (current.autosort)
 			{
 				if (!config::PerStripSorting)
@@ -258,6 +260,55 @@ private:
 		for (const PolyParam *pp = &polys[first]; pp != end; pp++)
 			if (pp->count > 2)
 				drawPoly(listType, sortTriangles, *pp, pp->first, pp->count);
+	}
+
+	void setTileClipScissor(u32 tileclip)
+	{
+		Rect clipRect;
+		if (matrices.getTileClip(tileclip, clipRect) == TileClipping::Outside)
+			metal::setScissor(clipRect.origin.x, clipRect.origin.y, clipRect.size.x, clipRect.size.y);
+		else
+			metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
+	}
+
+	// Same algorithm as the Vulkan renderer (Drawer::DrawModVols): build the volumes in the stencil buffer,
+	// then darken the shadowable pixels that ended up inside one.
+	void drawModVols(u32 first, u32 count)
+	{
+		if (count == 0 || rendContext->modtrig.empty() || !config::ModifierVolumes)
+			return;
+		static_assert(sizeof(ModTriangle) == 36, "ModTriangle layout changed");
+
+		const ModifierVolumeParam *params = &rendContext->global_param_mvo[first];
+		int modBase = -1;
+		for (u32 cmv = 0; cmv < count; cmv++)
+		{
+			const ModifierVolumeParam& param = params[cmv];
+			if (param.count == 0)
+				continue;
+			if (param.isNaomi2())
+				// TODO Naomi 2 modifier volumes are transformed by the N2 vertex shader
+				continue;
+			const u32 mvMode = param.isp.DepthMode;
+			if (modBase == -1)
+				modBase = param.first;
+
+			setTileClipScissor(param.tileclip);
+			if (!param.isp.VolumeLast && mvMode > 0)
+				metal::drawModVol(metal::ModVolMode::Or, param.isp.CullMode, param.first, param.count);	// open volume or quad
+			else
+				metal::drawModVol(metal::ModVolMode::Xor, param.isp.CullMode, param.first, param.count);	// closed volume
+
+			if (mvMode == 1 || mvMode == 2)
+			{
+				// Sum the area
+				metal::drawModVol(mvMode == 1 ? metal::ModVolMode::Inclusion : metal::ModVolMode::Exclusion,
+						param.isp.CullMode, modBase, param.first + param.count - modBase);
+				modBase = -1;
+			}
+		}
+		setTileClipScissor(0);
+		metal::drawModVolFinal(1.f - FPU_SHAD_SCALE.scale_factor / 256.f);
 	}
 
 	void drawSorted(u32 first, u32 last)

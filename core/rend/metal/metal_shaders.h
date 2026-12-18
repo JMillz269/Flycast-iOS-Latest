@@ -231,6 +231,35 @@ fragment float4 mainFragment(VtxOut in [[stage_in]],
 	return color;
 }
 
+// ---- modifier volumes ----
+struct ModVolIn
+{
+	float3 pos [[attribute(0)]];
+};
+
+struct ModVolOut
+{
+	float4 position [[position]];
+};
+
+vertex ModVolOut modVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
+{
+	float4 vpos = u.ndcMat * float4(in.pos, 1.0);
+	// same per-vertex depth as mainVertex so the volumes test against the same depth values
+	float w = 100000.0 * vpos.z;
+	vpos.z = clamp(log2(1.0 + max(w, -0.999999)) / 34.0, 0.0, 1.0);
+	vpos.w = 1.0;
+	vpos.y = -vpos.y;
+	ModVolOut o;
+	o.position = vpos;
+	return o;
+}
+
+fragment float4 modVolFragment(ModVolOut in [[stage_in]], constant float& shadowAlpha [[buffer(3)]])
+{
+	return float4(0.0, 0.0, 0.0, shadowAlpha);
+}
+
 // ---- screen quad ----
 struct QuadOut
 {

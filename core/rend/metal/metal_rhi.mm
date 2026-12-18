@@ -32,6 +32,13 @@ struct State
 	id<MTLRenderCommandEncoder> encoder = nil;
 	id<MTLBuffer> vertexBuffer = nil;
 	id<MTLBuffer> indexBuffer = nil;
+	id<MTLBuffer> modVolBuffer = nil;
+	MTLVertexDescriptor *modVolDescriptor = nil;		// float3 positions in buffer 2
+	MTLVertexDescriptor *modVolFinalDescriptor = nil;	// positions of the main vertices (buffer 0)
+	id<MTLRenderPipelineState> modVolPipeline = nil;
+	id<MTLRenderPipelineState> modVolFinalPipeline = nil;
+	id<MTLDepthStencilState> modVolStates[5] = {};
+	bool modVolInit = false;
 	bool statePipelineOk = true;
 	bool triangleList = false;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> pipelines;
@@ -280,6 +287,128 @@ bool createGameTargets(int width, int height)
 	return true;
 }
 
+id<MTLRenderPipelineState> makeModVolPipeline(bool final)
+{
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:@"modVolVertex"];
+	id<MTLFunction> fs = [g->library newFunctionWithName:@"modVolFragment"];
+	if (vs == nil || fs == nil)
+		return nil;
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = vs;
+	d.fragmentFunction = fs;
+	d.vertexDescriptor = final ? g->modVolFinalDescriptor : g->modVolDescriptor;
+	d.depthAttachmentPixelFormat = kDepthStencilFormat;
+	d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+	MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+	ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (final)
+	{
+		ca.blendingEnabled = YES;
+		ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+		ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+		ca.sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
+		ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+		ca.writeMask = MTLColorWriteMaskAll;
+	}
+	else
+	{
+		ca.blendingEnabled = NO;
+		ca.writeMask = MTLColorWriteMaskNone;
+	}
+	id<MTLRenderPipelineState> pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: modifier volume pipeline creation failed: %s",
+				error != nil ? [[error localizedDescription] UTF8String] : "?");
+	return pipeline;
+}
+
+// Same stencil logic as the Vulkan renderer (pipeline.cpp, CreateModVolPipeline).
+// Bit 0x80: set by opaque/punch-through polygons that can be shadowed. Bits 0-1: volume state.
+id<MTLDepthStencilState> makeModVolState(int mode)
+{
+	MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.depthWriteEnabled = NO;
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	switch (mode)
+	{
+	case 0: // Xor: invert bit 1 for each surface in front of the geometry
+		sd.stencilCompareFunction = MTLCompareFunctionAlways;
+		sd.stencilFailureOperation = MTLStencilOperationKeep;
+		sd.depthFailureOperation = MTLStencilOperationKeep;
+		sd.depthStencilPassOperation = MTLStencilOperationInvert;
+		sd.readMask = 0;
+		sd.writeMask = 2;
+		dd.depthCompareFunction = MTLCompareFunctionGreater;
+		break;
+	case 1: // Or: set bit 1
+		sd.stencilCompareFunction = MTLCompareFunctionAlways;
+		sd.stencilFailureOperation = MTLStencilOperationKeep;
+		sd.depthFailureOperation = MTLStencilOperationKeep;
+		sd.depthStencilPassOperation = MTLStencilOperationReplace;
+		sd.readMask = 2;
+		sd.writeMask = 2;
+		dd.depthCompareFunction = MTLCompareFunctionGreater;
+		break;
+	case 2: // Inclusion
+		sd.stencilCompareFunction = MTLCompareFunctionLessEqual;
+		sd.stencilFailureOperation = MTLStencilOperationZero;
+		sd.depthFailureOperation = MTLStencilOperationZero;
+		sd.depthStencilPassOperation = MTLStencilOperationReplace;
+		sd.readMask = 3;
+		sd.writeMask = 3;
+		break;
+	case 3: // Exclusion
+		sd.stencilCompareFunction = MTLCompareFunctionEqual;
+		sd.stencilFailureOperation = MTLStencilOperationZero;
+		sd.depthFailureOperation = MTLStencilOperationZero;
+		sd.depthStencilPassOperation = MTLStencilOperationKeep;
+		sd.readMask = 3;
+		sd.writeMask = 3;
+		break;
+	default: // Final: shade where 0x81 (shadowable and inside), clear the volume bits everywhere
+		sd.stencilCompareFunction = MTLCompareFunctionEqual;
+		sd.stencilFailureOperation = MTLStencilOperationZero;
+		sd.depthFailureOperation = MTLStencilOperationZero;
+		sd.depthStencilPassOperation = MTLStencilOperationZero;
+		sd.readMask = 0x81;
+		sd.writeMask = 3;
+		break;
+	}
+	dd.frontFaceStencil = sd;
+	dd.backFaceStencil = sd;
+	return [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dd];
+}
+
+bool initModVols()
+{
+	if (g->modVolInit)
+		return g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
+	g->modVolInit = true;
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat3;
+	vd.attributes[0].offset = 0;
+	vd.attributes[0].bufferIndex = 2;
+	vd.layouts[2].stride = 12;
+	vd.layouts[2].stepFunction = MTLVertexStepFunctionPerVertex;
+	g->modVolDescriptor = vd;
+	MTLVertexDescriptor *fd = [MTLVertexDescriptor vertexDescriptor];
+	fd.attributes[0].format = MTLVertexFormatFloat3;
+	fd.attributes[0].offset = 0;
+	fd.attributes[0].bufferIndex = 0;
+	fd.layouts[0].stride = kVertexStride;
+	fd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+	g->modVolFinalDescriptor = fd;
+	g->modVolPipeline = makeModVolPipeline(false);
+	g->modVolFinalPipeline = makeModVolPipeline(true);
+	for (int i = 0; i < 5; i++)
+		g->modVolStates[i] = makeModVolState(i);
+	if (g->modVolPipeline != nil && g->modVolFinalPipeline != nil)
+		NOTICE_LOG(RENDERER, "Metal: modifier volume pipelines ready");
+	return g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
+}
+
 }	// namespace
 
 bool init()
@@ -500,6 +629,7 @@ void endGameFrame()
 	}
 	g->vertexBuffer = nil;
 	g->indexBuffer = nil;
+	g->modVolBuffer = nil;
 }
 
 bool gameFrameActive() {
@@ -606,6 +736,51 @@ bool beginScreenPass()
 	// make sure the offscreen frame is submitted before the drawable's command buffer
 	endGameFrame();
 	return ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1)) != nil;
+}
+
+void uploadModVolGeometry(const void *triangles, size_t bytes)
+{
+	if (!gameFrameActive())
+		return;
+	g->modVolBuffer = bytes != 0 ? [MetalContext::Instance()->getDevice() newBufferWithBytes:triangles length:bytes options:MTLResourceStorageModeShared] : nil;
+	if (g->modVolBuffer != nil)
+		[g->encoder setVertexBuffer:g->modVolBuffer offset:0 atIndex:2];
+}
+
+void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount)
+{
+	if (!gameFrameActive() || g->modVolBuffer == nil || triangleCount == 0 || !initModVols())
+		return;
+	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolBuffer.length)
+		return;
+	const int m = (int)mode;
+	[g->encoder setRenderPipelineState:g->modVolPipeline];
+	[g->encoder setDepthStencilState:g->modVolStates[m]];
+	[g->encoder setStencilReferenceValue:m == 2 || m == 3 ? 1 : 2];
+	[g->encoder setCullMode:cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	g->statePipelineOk = false;	// the next polygon must set its own pipeline
+	g->draws++;
+	[g->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:firstTriangle * 3 vertexCount:triangleCount * 3];
+}
+
+void drawModVolFinal(float shadowAlpha)
+{
+	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || !initModVols())
+		return;
+	if (g->indexBuffer.length < 4 * 4)
+		return;
+	[g->encoder setRenderPipelineState:g->modVolFinalPipeline];
+	[g->encoder setDepthStencilState:g->modVolStates[4]];
+	[g->encoder setStencilReferenceValue:0x81];
+	[g->encoder setCullMode:MTLCullModeNone];
+	[g->encoder setFragmentBytes:&shadowAlpha length:sizeof(shadowAlpha) atIndex:3];
+	g->statePipelineOk = false;
+	g->draws++;
+	[g->encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip
+						   indexCount:4
+							indexType:MTLIndexTypeUInt32
+						  indexBuffer:g->indexBuffer
+					indexBufferOffset:0];
 }
 
 bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int viewHeight,

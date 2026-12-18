@@ -75,12 +75,6 @@ struct PolyConsts
 	float paletteIndex;
 };
 
-struct FragOut
-{
-	float4 color [[color(0)]];
-	float depth  [[depth(any)]];
-};
-
 vertex VtxOut mainVertex(VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
 {
 	float4 vpos = u.ndcMat * float4(in.pos, 1.0);
@@ -95,8 +89,12 @@ vertex VtxOut mainVertex(VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer
 		o.offsSmooth *= vpos.z;
 	}
 	o.uv.xy *= vpos.z;
+	// Hardware depth: the monotonic function the Vulkan renderer evaluates per pixel is evaluated per vertex
+	// and interpolated. Writing depth from the fragment shader would disable early-z / hidden surface
+	// removal, which is very slow on Apple GPUs at high internal resolutions.
+	float w = 100000.0 * vpos.z;
+	vpos.z = clamp(log2(1.0 + max(w, -0.999999)) / 34.0, 0.0, 1.0);
 	vpos.w = 1.0;
-	vpos.z = 0.0;
 	vpos.y = -vpos.y;
 	o.position = vpos;
 	return o;
@@ -135,7 +133,7 @@ float4 palettePixelBilinear(float2 coords, float paletteIndex, texture2d<float> 
 	return mix(temp0, temp1, weight.y);
 }
 
-fragment FragOut mainFragment(VtxOut in [[stage_in]],
+fragment float4 mainFragment(VtxOut in [[stage_in]],
 		constant FragUniforms& u [[buffer(0)]],
 		constant PolyConsts& pc [[buffer(1)]],
 		texture2d<float> tex [[texture(0)]],
@@ -217,10 +215,6 @@ fragment FragOut mainFragment(VtxOut in [[stage_in]],
 		color.a = 1.0;
 	}
 
-	float w = 100000.0 * in.uv.z;
-	FragOut out;
-	out.depth = log2(1.0 + max(w, -0.999999)) / 34.0;
-
 	if (kDithering) {
 		float ditherTable[16] = {
 			5., 13.,  7., 15.,
@@ -234,8 +228,7 @@ fragment FragOut mainFragment(VtxOut in [[stage_in]],
 		float4 dv = float4(r, r, r, 1.0) / u.ditherDivisor;
 		color = clamp(floor(color * 255.0 + dv) / 255.0, 0.0, 1.0);
 	}
-	out.color = color;
-	return out;
+	return color;
 }
 
 // ---- screen quad ----

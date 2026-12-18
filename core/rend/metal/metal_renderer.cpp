@@ -29,6 +29,7 @@
 
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -418,6 +419,7 @@ public:
 
 	void Process(TA_context *ctx) override
 	{
+		const auto processStart = std::chrono::steady_clock::now();
 		rendContext = &ctx->rend;
 		if (!ctx->rend.isRTT)
 			clearLastFrame = false;
@@ -432,6 +434,7 @@ public:
 
 		checkFogTexture();
 		checkPaletteTexture();
+		metal::noteProcessTime(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - processStart).count());
 	}
 
 	bool Render() override

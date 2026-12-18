@@ -88,6 +88,8 @@ struct SamplerDesc
 
 bool init();
 void term();
+// CPU time spent in Renderer::Process, for the periodic performance log
+void noteProcessTime(double milliseconds);
 
 // Textures. Every upload creates a new texture (the old one stays alive as long as in-flight command buffers use it).
 Handle createTexture(int width, int height, int mipLevels, TexFormat format);

@@ -8,8 +8,11 @@
 #include "metal_shaders.h"
 #include "log/Log.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <unordered_map>
+#include <vector>
 
 namespace metal
 {
@@ -35,7 +38,21 @@ struct State
 	std::unordered_map<uint32_t, id<MTLDepthStencilState>> depthStates;
 	std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> quadPipelines;
+	std::vector<id<MTLTexture>> pendingMipmaps;	// generated in one blit pass at the start of the next game frame
+	// performance counters (logged every kStatFrames game frames)
+	std::chrono::steady_clock::time_point frameStart;
+	double encodeMs = 0;
+	double processMs = 0;
+	std::atomic<double> gpuMs{0};
+	std::atomic<int> gpuFrames{0};
+	int frames = 0;
+	int draws = 0;
+	int textureUploads = 0;
+	int mipmapTextures = 0;
+	int newPipelines = 0;
 };
+
+constexpr int kStatFrames = 120;
 
 State *g = nullptr;
 
@@ -155,6 +172,7 @@ id<MTLRenderPipelineState> getPipeline(const DrawState& s)
 		ERROR_LOG(RENDERER, "Metal: pipeline creation failed (key %x): %s", key,
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
 	g->pipelines[key] = pipeline;
+	g->newPipelines++;
 	return pipeline;
 }
 
@@ -335,6 +353,7 @@ Handle createTexture(int width, int height, int mipLevels, TexFormat format)
 	id<MTLTexture> texture = [ctx->getDevice() newTextureWithDescriptor:td];
 	if (texture == nil)
 		return nullptr;
+	g->textureUploads++;
 	return (Handle)CFBridgingRetain(texture);
 }
 
@@ -348,15 +367,30 @@ void uploadTextureLevel(Handle handle, int level, int width, int height, const v
 
 void generateMipmaps(Handle handle)
 {
-	MetalContext *ctx = MetalContext::Instance();
-	if (handle == nullptr || ctx == nullptr)
+	if (g == nullptr || handle == nullptr)
 		return;
-	id<MTLTexture> texture = (__bridge id<MTLTexture>)handle;
+	g->pendingMipmaps.push_back((__bridge id<MTLTexture>)handle);
+}
+
+void noteProcessTime(double milliseconds)
+{
+	if (g != nullptr)
+		g->processMs += milliseconds;
+}
+
+static void flushMipmaps()
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g->pendingMipmaps.empty() || ctx == nullptr)
+		return;
 	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	[blit generateMipmapsForTexture:texture];
+	for (id<MTLTexture> texture : g->pendingMipmaps)
+		[blit generateMipmapsForTexture:texture];
 	[blit endEncoding];
 	[cb commit];
+	g->mipmapTextures += (int)g->pendingMipmaps.size();
+	g->pendingMipmaps.clear();
 }
 
 void releaseHandle(Handle handle)
@@ -373,6 +407,8 @@ bool beginGameFrame(int width, int height, bool clear)
 	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
 		return false;
 	endGameFrame();
+	g->frameStart = std::chrono::steady_clock::now();
+	flushMipmaps();
 	if (g->gameColor == nil || g->gameWidth != width || g->gameHeight != height)
 	{
 		if (!createGameTargets(width, height))
@@ -422,8 +458,29 @@ void endGameFrame()
 		g->encoder = nil;
 	}
 	if (g->commandBuffer != nil) {
+		State *state = g;
+		[g->commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+			if (g != state)
+				return;
+			const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+			double expected = state->gpuMs.load();
+			while (!state->gpuMs.compare_exchange_weak(expected, expected + ms)) {}
+			state->gpuFrames++;
+		}];
 		[g->commandBuffer commit];
 		g->commandBuffer = nil;
+		g->encodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g->frameStart).count();
+		if (++g->frames >= kStatFrames)
+		{
+			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
+			NOTICE_LOG(RENDERER, "Metal perf (%d frames): process %.2f ms, encode %.2f ms, GPU %.2f ms (%d frames timed), %.0f draws, %d texture uploads, %d mipmapped, %d new pipelines, target %dx%d",
+					g->frames, g->processMs / g->frames, g->encodeMs / g->frames, g->gpuMs.load() / gf, g->gpuFrames.load(),
+					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->gameWidth, g->gameHeight);
+			g->frames = g->draws = g->textureUploads = g->mipmapTextures = g->newPipelines = 0;
+			g->encodeMs = g->processMs = 0;
+			g->gpuMs = 0;
+			g->gpuFrames = 0;
+		}
 	}
 	g->vertexBuffer = nil;
 	g->indexBuffer = nil;
@@ -517,6 +574,7 @@ void drawIndexed(uint32_t firstIndex, uint32_t indexCount)
 		return;
 	if ((size_t)(firstIndex + indexCount) * 4 > g->indexBuffer.length)
 		return;
+	g->draws++;
 	[g->encoder drawIndexedPrimitives:g->triangleList ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip
 						   indexCount:indexCount
 							indexType:MTLIndexTypeUInt32

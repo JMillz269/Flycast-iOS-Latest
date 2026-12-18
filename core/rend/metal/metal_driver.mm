@@ -4,7 +4,6 @@
 */
 #include "metal_driver.h"
 #include "metal_context.h"
-#include "hw/pvr/Renderer_if.h"
 #include "imgui_impl_metal.h"
 
 MetalDriver::MetalDriver()
@@ -50,8 +49,7 @@ void MetalDriver::renderDrawData(ImDrawData *drawData, bool gui_open)
 	id<MTLRenderCommandEncoder> encoder = ctx->beginRenderPass();
 	if (encoder == nil)
 		return;
-	if (gui_open && renderer != nullptr)
-		renderer->RenderLastFrame(); // TODO draw the last emulated frame behind the UI
+	// TODO when gui_open: draw the last emulated frame behind the UI
 	ImGui_ImplMetal_RenderDrawData(drawData, ctx->getCommandBuffer(), encoder);
 	ctx->endRenderPass();
 }

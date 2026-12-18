@@ -4,12 +4,14 @@
 
 	Phase 1: backend plumbing (context, ImGui driver, frame presentation, MSL library
 	compilation with function constants). Game geometry is parsed (TA) but not drawn yet.
+
+	Plain C++ on purpose (see metal_bridge.h).
 */
-#include "metal_context.h"
-#include "metal_shaders.h"
+#include "metal_bridge.h"
 #include "hw/pvr/Renderer_if.h"
 #include "hw/pvr/ta.h"
 #include "hw/pvr/ta_ctx.h"
+#include "wsi/context.h"
 #include "ui/gui.h"
 #include "ui/imgui_driver.h"
 #include "imgui.h"
@@ -18,34 +20,13 @@
 class MetalRenderer final : public Renderer
 {
 public:
-	bool Init() override
-	{
-		MetalContext *ctx = MetalContext::Instance();
-		if (ctx == nullptr)
-			return false;
-		NSError *error = nil;
-		quadLibrary = [ctx->getDevice() newLibraryWithSource:[NSString stringWithUTF8String:kQuadShaderSource]
-													 options:nil
-													   error:&error];
-		if (quadLibrary == nil) {
-			ERROR_LOG(RENDERER, "Metal: MSL compilation failed: %s", [[error localizedDescription] UTF8String]);
-			return false;
-		}
-		// Make sure the function-constant specialization path works
-		MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
-		bool ignoreAlpha = false;
-		[constants setConstantValue:&ignoreAlpha type:MTLDataTypeBool atIndex:0];
-		id<MTLFunction> fragment = [quadLibrary newFunctionWithName:@"quadFragment" constantValues:constants error:&error];
-		if (fragment == nil) {
-			ERROR_LOG(RENDERER, "Metal: function specialization failed: %s", [[error localizedDescription] UTF8String]);
-			return false;
-		}
-		return true;
+	bool Init() override {
+		return metal::initShaders();
 	}
 
 	void Term() override
 	{
-		quadLibrary = nil;
+		metal::termShaders();
 		rendContext = nullptr;
 	}
 
@@ -54,8 +35,8 @@ public:
 		rendContext = &ctx->rend;
 		if (!ctx->rend.isRTT)
 			clearLastFrame = false;
-		if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
-			MetalContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
+		if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0 && GraphicsContext::Instance() != nullptr)
+			GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
 		resetTextureCache = false;
 		ta_parse(ctx, true);
 	}
@@ -78,9 +59,8 @@ public:
 	{
 		if (clearLastFrame)
 			return false;
-		MetalContext *ctx = MetalContext::Instance();
 		// Distinct dark purple so it is obvious the Metal backend is presenting while the game pass is not ported yet
-		if (ctx == nullptr || ctx->beginRenderPass(MTLClearColorMake(0.08, 0.0, 0.15, 1.0)) == nil)
+		if (!metal::beginGameFrame(0.08, 0.0, 0.15, 1.0))
 			return false;
 		gui_draw_osd();
 		imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
@@ -88,7 +68,6 @@ public:
 	}
 
 private:
-	id<MTLLibrary> quadLibrary = nil;
 	rend_context *rendContext = nullptr;
 };
 

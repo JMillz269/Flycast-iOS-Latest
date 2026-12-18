@@ -30,8 +30,25 @@
 #include "rend/vulkan/vulkan_context.h"
 #endif
 
+#ifdef USE_METAL
+void createMetalContext(void *window, void *display);
+#endif
+
 void initRenderApi(void *window, void *display)
 {
+#ifdef USE_METAL
+	if (isMetal(config::RendererType))
+	{
+		try {
+			createMetalContext(window, display);
+			return;
+		} catch (const std::exception& e) {
+			// Fall back to OpenGL
+			WARN_LOG(RENDERER, "Metal init failed. Falling back to OpenGL (%s)", e.what());
+			config::RendererType = RenderType::OpenGL;
+		}
+	}
+#endif
 #ifdef USE_VULKAN
 	if (isVulkan(config::RendererType))
 	{

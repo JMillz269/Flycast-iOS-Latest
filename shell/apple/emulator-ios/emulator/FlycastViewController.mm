@@ -49,7 +49,16 @@
 
 #import "AltKit-Swift.h"
 
-// View backed by a CAMetalLayer, used as the presentation surface when the Vulkan (MoltenVK) renderer is selected
+// Renderers that present on the CAMetalLayer view (Vulkan through MoltenVK, or the native Metal renderer)
+static inline bool usesMetalView(RenderType type) {
+	return isVulkan(type) || isMetal(type);
+}
+// 0: OpenGL, 1: Vulkan, 2: Metal
+static inline int renderApiOf(RenderType type) {
+	return isMetal(type) ? 2 : isVulkan(type) ? 1 : 0;
+}
+
+// View backed by a CAMetalLayer, used as the presentation surface when the Vulkan (MoltenVK) or Metal renderer is selected
 @interface FCMetalView : UIView
 @end
 
@@ -755,9 +764,9 @@ bool checkTryDebug()
 	static RenderType activeRenderer = config::RendererType;
 	if (config::RendererType != activeRenderer)
 	{
-		const bool apiChanged = isVulkan(activeRenderer) != isVulkan(config::RendererType);
+		const bool apiChanged = renderApiOf(activeRenderer) != renderApiOf(config::RendererType);
         // Put the Metal view back in the hierarchy *before* Vulkan creates its swapchain on it
-        if (isVulkan(config::RendererType) && self.metalView.superview == nil) {
+        if (usesMetalView(config::RendererType) && self.metalView.superview == nil) {
             self.metalView.hidden = NO;
             [self.view insertSubview:self.metalView atIndex:0];
             [self.view layoutIfNeeded];
@@ -782,7 +791,7 @@ bool checkTryDebug()
 		mainui_init();
 		activeRenderer = config::RendererType;
         // Take the Metal view out of the hierarchy entirely while OpenGL is active
-        if (!isVulkan(config::RendererType))
+        if (!usesMetalView(config::RendererType))
             [self.metalView removeFromSuperview];
 	}
 
@@ -790,7 +799,7 @@ bool checkTryDebug()
 	// (the main screen's native size) is wrong whenever the window doesn't cover the whole main screen, which
 	// misplaces the picture and the virtual gamepad relative to the touch areas.
 	// Vulkan gets its size from the swapchain instead.
-	if (!isVulkan(config::RendererType) && view.drawableWidth > 0 && view.drawableHeight > 0
+	if (!usesMetalView(config::RendererType) && view.drawableWidth > 0 && view.drawableHeight > 0
 			&& (view.drawableWidth != settings.display.width || view.drawableHeight != settings.display.height))
 	{
 		INFO_LOG(RENDERER, "OpenGL drawable size %d x %d (was %d x %d)", (int)view.drawableWidth, (int)view.drawableHeight,
@@ -799,7 +808,7 @@ bool checkTryDebug()
 		settings.display.height = (int)view.drawableHeight;
 	}
 
-	if (mainui_rend_frame() && isVulkan(config::RendererType) && imguiDriver != nullptr)
+	if (mainui_rend_frame() && usesMetalView(config::RendererType) && imguiDriver != nullptr)
 	{
 		try {
 			imguiDriver->present();

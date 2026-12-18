@@ -24,7 +24,8 @@ enum RenderAPI {
 	OpenGL,
 	Vulkan,
 	DirectX9,
-	DirectX11
+	DirectX11,
+	Metal
 };
 
 void gui_settings_video()
@@ -50,6 +51,10 @@ void gui_settings_video()
 		renderApi = Vulkan;
 		perPixel = true;
 		break;
+	case RenderType::Metal:
+		renderApi = Metal;
+		perPixel = false;
+		break;
 	case RenderType::DirectX9:
 		renderApi = DirectX9;
 		perPixel = false;
@@ -66,6 +71,9 @@ void gui_settings_video()
 
 	constexpr int apiCount = 0
 		#ifdef USE_VULKAN
+			+ 1
+		#endif
+		#ifdef USE_METAL
 			+ 1
 		#endif
 		#ifdef USE_DX9
@@ -97,6 +105,12 @@ void gui_settings_video()
 #else
 			ImGui::RadioButton("Vulkan", &renderApi, Vulkan);
 #endif // __APPLE__
+			ImGui::NextColumn();
+#endif
+#ifdef USE_METAL
+			ImGui::RadioButton("Metal", &renderApi, Metal);
+			ImGui::SameLine(0, innerSpacing);
+			ShowHelpMarker(T("Native Metal renderer"));
 			ImGui::NextColumn();
 #endif
 #ifdef USE_DX9
@@ -430,6 +444,9 @@ void gui_settings_video()
     	break;
     case Vulkan:
     	config::RendererType = perPixel ? RenderType::Vulkan_OIT : RenderType::Vulkan;
+    	break;
+    case Metal:
+    	config::RendererType = RenderType::Metal;
     	break;
     case DirectX9:
     	config::RendererType = RenderType::DirectX9;

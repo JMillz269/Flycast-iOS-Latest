@@ -1,0 +1,81 @@
+/*
+	Native Metal graphics context for Flycast (iOS / macOS).
+
+	This file is part of Flycast.
+
+    Flycast is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    Flycast is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+*/
+#pragma once
+#ifndef __OBJC__
+#error "metal_context.h must only be included from Objective-C++ (.mm) files"
+#endif
+#include "wsi/context.h"
+
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+// Owns the MTLDevice, the command queue and the per-frame drawable / command buffer / encoder.
+// Frame lifecycle (one presented frame):
+//   beginFrame()      acquire drawable + command buffer
+//   beginRenderPass() open the encoder on the drawable (clears it)
+//   ... draw ...
+//   endRenderPass()
+//   present()         present the drawable and commit the command buffer
+class MetalContext final : public GraphicsContext
+{
+public:
+	// window is the CAMetalLayer to render to
+	static void Create(void *window);
+	static MetalContext *Instance();
+
+	~MetalContext() override;
+
+	std::string getDriverName() override { return "Metal"; }
+	std::string getDriverVersion() override;
+	bool isAMD() override { return false; }
+	bool hasPerPixel() override { return false; }
+	void resize() override;
+
+	id<MTLDevice> getDevice() const { return device; }
+	id<MTLCommandQueue> getQueue() const { return queue; }
+	MTLPixelFormat getColorFormat() const { return layer.pixelFormat; }
+
+	// Returns false if no drawable is available (the frame must then be skipped)
+	bool beginFrame();
+	bool isFrameActive() const { return commandBuffer != nil; }
+	id<MTLCommandBuffer> getCommandBuffer() const { return commandBuffer; }
+	MTLRenderPassDescriptor *getRenderPassDescriptor() const { return passDescriptor; }
+
+	id<MTLRenderCommandEncoder> beginRenderPass(MTLClearColor clearColor = MTLClearColorMake(0, 0, 0, 1));
+	id<MTLRenderCommandEncoder> getEncoder() const { return encoder; }
+	void endRenderPass();
+	void present();
+
+	int getWidth() const { return width; }
+	int getHeight() const { return height; }
+
+private:
+	explicit MetalContext(void *window);
+	void updateSize();
+
+	CAMetalLayer *layer = nil;
+	id<MTLDevice> device = nil;
+	id<MTLCommandQueue> queue = nil;
+	id<CAMetalDrawable> drawable = nil;
+	id<MTLCommandBuffer> commandBuffer = nil;
+	id<MTLRenderCommandEncoder> encoder = nil;
+	MTLRenderPassDescriptor *passDescriptor = nil;
+	int width = 0;
+	int height = 0;
+};

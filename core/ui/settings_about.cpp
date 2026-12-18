@@ -101,6 +101,8 @@ void gui_settings_about()
 		header("OpenGL");
 	else if (isVulkan(config::RendererType))
 		header("Vulkan");
+	else if (isMetal(config::RendererType))
+		header("Metal");
 	else if (isDirectX(config::RendererType))
 		header("DirectX");
 	ImGui::Text(T("Driver Name: %s"), GraphicsContext::Instance()->getDriverName().c_str());

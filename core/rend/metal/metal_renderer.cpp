@@ -450,6 +450,7 @@ public:
 		}
 		if (!drawer.draw(rendContext, fogTexture, paletteTexture))
 			return false;
+		frameRendered = true;
 		frameWidth = rendContext->framebufferWidth;
 		frameHeight = rendContext->framebufferHeight;
 		aspectRatio = getOutputFramebufferAspectRatio();
@@ -487,6 +488,7 @@ public:
 			fbHeight = height;
 		}
 		framebufferRendered = true;
+		frameRendered = true;
 		clearLastFrame = false;
 	}
 
@@ -498,6 +500,12 @@ public:
 	{
 		if (clearLastFrame)
 			return false;
+		// Like the Vulkan renderer: only present when a new frame was rendered since the last present.
+		// Presenting duplicates makes the main loop spend a display refresh per extra Present message,
+		// which halves the emulation speed.
+		if (!frameRendered)
+			return false;
+		frameRendered = false;
 		const auto presentStart = std::chrono::steady_clock::now();
 		const bool ok = doPresent();
 		metal::notePresentTime(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - presentStart).count());
@@ -593,6 +601,7 @@ private:
 	metal::Handle paletteTexture = nullptr;
 	metal::Handle framebufferTexture = nullptr;
 	bool framebufferRendered = false;
+	bool frameRendered = false;
 	int frameWidth = 640;
 	int frameHeight = 480;
 	int fbWidth = 640;

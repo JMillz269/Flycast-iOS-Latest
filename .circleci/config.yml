@@ -1,0 +1,145 @@
+version: 2.1
+
+# iOS IPA build for Flycast on CircleCI macOS runners.
+# Mirrors .github/workflows/build-ios.yml (GitHub runners were timing out).
+#
+# One-time setup: in CircleCI choose "Projects" > this repo > "Set Up Project" > use the
+# existing config on the branch that contains this file. macOS resource classes must be
+# available on your CircleCI plan.
+
+parameters:
+  xcode-version:
+    type: string
+    default: "16.4.0"
+  resource-class:
+    type: string
+    default: "m4pro.medium"
+  moltenvk-tag:
+    type: string
+    default: "v1.4.2"
+
+jobs:
+  build-ios:
+    macos:
+      xcode: << pipeline.parameters.xcode-version >>
+    resource_class: << pipeline.parameters.resource-class >>
+    environment:
+      BUILD_TYPE: Release
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - checkout
+
+      - run:
+          name: Fetch submodules and tags
+          command: |
+            git submodule sync --recursive
+            git submodule update --init --recursive
+            git fetch --tags --force || true
+
+      # Same version scheme as upstream's CI artifacts (e.g. v2.6-12)
+      - run:
+          name: Get git version
+          command: |
+            version=$(git describe --tags --always | cut -d- -f1,2)
+            echo "export FLYCAST_VERSION=$version" >> "$BASH_ENV"
+            echo "Version: $version"
+
+      - run:
+          name: Show Xcode
+          command: xcodebuild -version
+
+      # ldid is required: the CMake IPA step signs the binary with entitlements.
+      - run:
+          name: Install build tools
+          command: |
+            brew list ldid >/dev/null 2>&1 || brew install ldid
+            brew list cmake >/dev/null 2>&1 || brew install cmake
+            ldid -h 2>&1 | head -n 1 || true
+            cmake --version | head -n 1
+
+      - restore_cache:
+          keys:
+            - openmp-xcframework-v1-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
+
+      - run:
+          name: Build OpenMP.xcframework
+          command: |
+            if [ -d shell/apple/emulator-ios/OpenMP/OpenMP.xcframework ]; then
+              echo "OpenMP.xcframework restored from cache"
+            else
+              ./shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh --disableSimulator
+            fi
+          no_output_timeout: 30m
+
+      - save_cache:
+          key: openmp-xcframework-v1-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
+          paths:
+            - shell/apple/emulator-ios/OpenMP/OpenMP.xcframework
+
+      # MoltenVK is only needed while the Vulkan renderer is still built for iOS.
+      # If it can't be fetched, the build continues with the native Metal renderer only.
+      - run:
+          name: Fetch MoltenVK (iOS static library, optional)
+          command: |
+            mkdir -p mvk && cd mvk
+            LIB=""
+            for asset in MoltenVK-ios.tar MoltenVK-all.tar; do
+              if curl -fL --retry 3 -o "$asset" "https://github.com/KhronosGroup/MoltenVK/releases/download/<< pipeline.parameters.moltenvk-tag >>/${asset}"; then
+                tar xf "$asset" && break
+              fi
+            done
+            LIB=$(find "$PWD" -path "*ios-arm64/*" -name "libMoltenVK.a" | head -n 1)
+            echo "MoltenVK lib: ${LIB:-<none>}"
+            echo "export MOLTENVK_IOS_LIB=\"$LIB\"" >> "$BASH_ENV"
+
+      # Fresh build dir on purpose: the repo's committed build/ folder is a
+      # generated Xcode project with absolute /Users/... paths.
+      - run:
+          name: Configure
+          command: |
+            cmake -B build-ios \
+              -G Xcode \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_XCODE_ATTRIBUTE_GCC_OPTIMIZATION_LEVEL=3 \
+              -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+              ${MOLTENVK_IOS_LIB:+-DMOLTENVK_IOS_LIB=$MOLTENVK_IOS_LIB}
+
+      - run:
+          name: Build Release (also produces Flycast.ipa)
+          command: |
+            set -o pipefail
+            cmake --build build-ios --config $BUILD_TYPE -- -jobs $(sysctl -n hw.ncpu) 2>&1 | tee build.log | tail -n 150
+          no_output_timeout: 60m
+
+      - run:
+          name: Locate IPA
+          command: |
+            IPA=$(find build-ios -name "Flycast.ipa" | head -n 1)
+            if [ -z "$IPA" ]; then
+              echo "Flycast.ipa not found"
+              find build-ios -name "*.app" -o -name "*.ipa"
+              exit 1
+            fi
+            mkdir -p artifact
+            cp "$IPA" "artifact/Flycast-iOS-${FLYCAST_VERSION}.ipa"
+            ls -lh artifact
+
+      - store_artifacts:
+          path: artifact
+          destination: ipa
+
+      - store_artifacts:
+          path: build.log
+          destination: logs/build.log
+          when: always
+
+workflows:
+  build-ios:
+    jobs:
+      - build-ios:
+          filters:
+            branches:
+              only:
+                - native-metal-renderer
+                - main

@@ -1,0 +1,577 @@
+/*
+	Metal GPU layer of the native Metal renderer: MSL library, pipelines, textures, game render target
+	and screen quad. The game logic lives in metal_renderer.cpp (plain C++, see metal_rhi.h).
+	GPL-2.0-or-later, see metal_context.h
+*/
+#include "metal_rhi.h"
+#include "metal_context.h"
+#include "metal_shaders.h"
+#include "log/Log.h"
+
+#include <cstring>
+#include <unordered_map>
+
+namespace metal
+{
+namespace
+{
+
+struct State
+{
+	id<MTLLibrary> library = nil;
+	MTLVertexDescriptor *vertexDescriptor = nil;
+	id<MTLTexture> dummy = nil;				// 1x1 white, bound when a shader needs a texture and there is none
+	id<MTLTexture> gameColor = nil;
+	id<MTLTexture> gameDepth = nil;
+	int gameWidth = 0;
+	int gameHeight = 0;
+	id<MTLCommandBuffer> commandBuffer = nil;
+	id<MTLRenderCommandEncoder> encoder = nil;
+	id<MTLBuffer> vertexBuffer = nil;
+	id<MTLBuffer> indexBuffer = nil;
+	bool statePipelineOk = true;
+	bool triangleList = false;
+	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> pipelines;
+	std::unordered_map<uint32_t, id<MTLDepthStencilState>> depthStates;
+	std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
+	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> quadPipelines;
+};
+
+State *g = nullptr;
+
+constexpr MTLPixelFormat kDepthStencilFormat = MTLPixelFormatDepth32Float_Stencil8;
+
+void setBool(MTLFunctionConstantValues *cv, bool value, NSUInteger index) {
+	[cv setConstantValue:&value type:MTLDataTypeBool atIndex:index];
+}
+
+void setInt(MTLFunctionConstantValues *cv, int value, NSUInteger index) {
+	[cv setConstantValue:&value type:MTLDataTypeInt atIndex:index];
+}
+
+MTLBlendFactor blendFactor(int instr, bool src)
+{
+	switch (instr)
+	{
+	case 0: return MTLBlendFactorZero;
+	case 1: return MTLBlendFactorOne;
+	case 2: return src ? MTLBlendFactorDestinationColor : MTLBlendFactorSourceColor;
+	case 3: return src ? MTLBlendFactorOneMinusDestinationColor : MTLBlendFactorOneMinusSourceColor;
+	case 4: return MTLBlendFactorSourceAlpha;
+	case 5: return MTLBlendFactorOneMinusSourceAlpha;
+	case 6: return MTLBlendFactorDestinationAlpha;
+	case 7: return MTLBlendFactorOneMinusDestinationAlpha;
+	default: return MTLBlendFactorZero;
+	}
+}
+
+MTLCompareFunction depthCompare(int mode)
+{
+	static const MTLCompareFunction table[] = {
+		MTLCompareFunctionNever,
+		MTLCompareFunctionLess,
+		MTLCompareFunctionEqual,
+		MTLCompareFunctionLessEqual,
+		MTLCompareFunctionGreater,
+		MTLCompareFunctionNotEqual,
+		MTLCompareFunctionGreaterEqual,
+		MTLCompareFunctionAlways,
+	};
+	return table[mode & 7];
+}
+
+uint32_t pipelineKey(const DrawState& s)
+{
+	uint32_t k = 0;
+	k |= (uint32_t)s.gouraud << 0;
+	k |= (uint32_t)s.alphaTest << 1;
+	k |= (uint32_t)s.insideClip << 2;
+	k |= (uint32_t)s.useAlpha << 3;
+	k |= (uint32_t)s.texture << 4;
+	k |= (uint32_t)s.ignoreTexAlpha << 5;
+	k |= (uint32_t)s.offset << 6;
+	k |= (uint32_t)s.bumpmap << 7;
+	k |= (uint32_t)s.clamping << 8;
+	k |= (uint32_t)s.trilinear << 9;
+	k |= (uint32_t)s.dithering << 10;
+	k |= (uint32_t)(s.shaderInstr & 3) << 11;
+	k |= (uint32_t)(s.fog & 3) << 13;
+	k |= (uint32_t)(s.palette & 3) << 15;
+	k |= (uint32_t)(s.srcBlend & 7) << 17;
+	k |= (uint32_t)(s.dstBlend & 7) << 20;
+	return k;
+}
+
+id<MTLRenderPipelineState> getPipeline(const DrawState& s)
+{
+	const uint32_t key = pipelineKey(s);
+	auto it = g->pipelines.find(key);
+	if (it != g->pipelines.end())
+		return it->second;
+
+	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+	setBool(cv, s.gouraud, 0);
+	setBool(cv, s.alphaTest, 1);
+	setBool(cv, s.insideClip, 2);
+	setBool(cv, s.useAlpha, 3);
+	setBool(cv, s.texture, 4);
+	setBool(cv, s.ignoreTexAlpha, 5);
+	setBool(cv, s.offset, 6);
+	setBool(cv, s.bumpmap, 7);
+	setBool(cv, s.clamping, 8);
+	setBool(cv, s.trilinear, 9);
+	setBool(cv, s.dithering, 10);
+	setInt(cv, s.shaderInstr, 11);
+	setInt(cv, s.fog, 12);
+	setInt(cv, s.palette, 13);
+
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:@"mainVertex" constantValues:cv error:&error];
+	id<MTLFunction> fs = nil;
+	if (vs != nil)
+		fs = [g->library newFunctionWithName:@"mainFragment" constantValues:cv error:&error];
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (vs != nil && fs != nil)
+	{
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = vs;
+		d.fragmentFunction = fs;
+		d.vertexDescriptor = g->vertexDescriptor;
+		d.depthAttachmentPixelFormat = kDepthStencilFormat;
+		d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+		MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+		ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+		ca.blendingEnabled = YES;
+		ca.sourceRGBBlendFactor = blendFactor(s.srcBlend, true);
+		ca.destinationRGBBlendFactor = blendFactor(s.dstBlend, false);
+		ca.rgbBlendOperation = MTLBlendOperationAdd;
+		ca.sourceAlphaBlendFactor = blendFactor(s.srcBlend, true);
+		ca.destinationAlphaBlendFactor = blendFactor(s.dstBlend, false);
+		ca.alphaBlendOperation = MTLBlendOperationAdd;
+		ca.writeMask = MTLColorWriteMaskAll;
+		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	}
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: pipeline creation failed (key %x): %s", key,
+				error != nil ? [[error localizedDescription] UTF8String] : "?");
+	g->pipelines[key] = pipeline;
+	return pipeline;
+}
+
+id<MTLDepthStencilState> getDepthState(const DrawState& s)
+{
+	const uint32_t key = (uint32_t)(s.depthFunc & 7) | ((uint32_t)s.depthWrite << 3) | ((uint32_t)(s.stencilMode & 3) << 4);
+	auto it = g->depthStates.find(key);
+	if (it != g->depthStates.end())
+		return it->second;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.depthCompareFunction = depthCompare(s.depthFunc);
+	dd.depthWriteEnabled = s.depthWrite;
+	if (s.stencilMode != 0)
+	{
+		MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+		sd.stencilCompareFunction = MTLCompareFunctionAlways;
+		sd.stencilFailureOperation = MTLStencilOperationKeep;
+		sd.depthFailureOperation = MTLStencilOperationKeep;
+		sd.depthStencilPassOperation = MTLStencilOperationReplace;
+		sd.readMask = 0;
+		sd.writeMask = 0x80;
+		dd.frontFaceStencil = sd;
+		dd.backFaceStencil = sd;
+	}
+	id<MTLDepthStencilState> state = [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dd];
+	g->depthStates[key] = state;
+	return state;
+}
+
+id<MTLSamplerState> getSampler(const SamplerDesc& sd)
+{
+	const uint32_t key = (uint32_t)sd.linear | ((uint32_t)sd.mipLinear << 1) | ((uint32_t)sd.clampU << 2)
+			| ((uint32_t)sd.clampV << 3) | ((uint32_t)sd.flipU << 4) | ((uint32_t)sd.flipV << 5);
+	auto it = g->samplers.find(key);
+	if (it != g->samplers.end())
+		return it->second;
+	MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+	d.minFilter = sd.linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+	d.magFilter = d.minFilter;
+	d.mipFilter = sd.mipLinear ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+	d.sAddressMode = sd.clampU ? MTLSamplerAddressModeClampToEdge
+			: sd.flipU ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
+	d.tAddressMode = sd.clampV ? MTLSamplerAddressModeClampToEdge
+			: sd.flipV ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
+	id<MTLSamplerState> state = [MetalContext::Instance()->getDevice() newSamplerStateWithDescriptor:d];
+	g->samplers[key] = state;
+	return state;
+}
+
+id<MTLRenderPipelineState> getQuadPipeline(bool rotate, bool ignoreAlpha, MTLPixelFormat format)
+{
+	const uint32_t key = (uint32_t)rotate | ((uint32_t)ignoreAlpha << 1) | ((uint32_t)format << 8);
+	auto it = g->quadPipelines.find(key);
+	if (it != g->quadPipelines.end())
+		return it->second;
+	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+	setBool(cv, rotate, 20);
+	setBool(cv, ignoreAlpha, 21);
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:@"quadVertex" constantValues:cv error:&error];
+	id<MTLFunction> fs = nil;
+	if (vs != nil)
+		fs = [g->library newFunctionWithName:@"quadFragment" constantValues:cv error:&error];
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (vs != nil && fs != nil)
+	{
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = vs;
+		d.fragmentFunction = fs;
+		d.colorAttachments[0].pixelFormat = format;
+		d.colorAttachments[0].blendingEnabled = NO;
+		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	}
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: quad pipeline creation failed: %s",
+				error != nil ? [[error localizedDescription] UTF8String] : "?");
+	g->quadPipelines[key] = pipeline;
+	return pipeline;
+}
+
+bool createGameTargets(int width, int height)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			width:width height:height mipmapped:NO];
+	cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	cd.storageMode = MTLStorageModePrivate;
+	MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kDepthStencilFormat
+			width:width height:height mipmapped:NO];
+	dd.usage = MTLTextureUsageRenderTarget;
+	dd.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> color = [ctx->getDevice() newTextureWithDescriptor:cd];
+	id<MTLTexture> depth = [ctx->getDevice() newTextureWithDescriptor:dd];
+	if (color == nil || depth == nil) {
+		ERROR_LOG(RENDERER, "Metal: can't create the %d x %d game render target", width, height);
+		return false;
+	}
+	g->gameColor = color;
+	g->gameDepth = depth;
+	g->gameWidth = width;
+	g->gameHeight = height;
+	NOTICE_LOG(RENDERER, "Metal: game render target %d x %d", width, height);
+	return true;
+}
+
+}	// namespace
+
+bool init()
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (ctx == nullptr)
+		return false;
+	term();
+	g = new State();
+
+	NSError *error = nil;
+	MTLCompileOptions *options = [MTLCompileOptions new];
+	g->library = [ctx->getDevice() newLibraryWithSource:[NSString stringWithUTF8String:kMetalShaderSource]
+												 options:options
+												   error:&error];
+	if (g->library == nil) {
+		ERROR_LOG(RENDERER, "Metal: MSL compilation failed: %s", [[error localizedDescription] UTF8String]);
+		delete g;
+		g = nullptr;
+		return false;
+	}
+
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	// struct Vertex (hw/pvr/ta_ctx.h): pos float3 @0, base color @12, offset color @16, uv float2 @20
+	vd.attributes[0].format = MTLVertexFormatFloat3;
+	vd.attributes[0].offset = 0;
+	vd.attributes[0].bufferIndex = 0;
+	vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+	vd.attributes[1].offset = 12;
+	vd.attributes[1].bufferIndex = 0;
+	vd.attributes[2].format = MTLVertexFormatUChar4Normalized;
+	vd.attributes[2].offset = 16;
+	vd.attributes[2].bufferIndex = 0;
+	vd.attributes[3].format = MTLVertexFormatFloat2;
+	vd.attributes[3].offset = 20;
+	vd.attributes[3].bufferIndex = 0;
+	vd.layouts[0].stride = kVertexStride;
+	vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+	g->vertexDescriptor = vd;
+
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			width:1 height:1 mipmapped:NO];
+	td.usage = MTLTextureUsageShaderRead;
+	g->dummy = [ctx->getDevice() newTextureWithDescriptor:td];
+	const uint32_t white = 0xFFFFFFFF;
+	[g->dummy replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&white bytesPerRow:4];
+
+	NOTICE_LOG(RENDERER, "Metal: MSL library compiled");
+	return true;
+}
+
+void term()
+{
+	if (g == nullptr)
+		return;
+	endGameFrame();
+	delete g;
+	g = nullptr;
+}
+
+Handle createTexture(int width, int height, int mipLevels, TexFormat format)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
+		return nullptr;
+	MTLTextureDescriptor *td = [MTLTextureDescriptor
+			texture2DDescriptorWithPixelFormat:(format == TexFormat::R8 ? MTLPixelFormatR8Unorm : MTLPixelFormatRGBA8Unorm)
+			width:width height:height mipmapped:NO];
+	td.mipmapLevelCount = mipLevels < 1 ? 1 : mipLevels;
+	td.usage = MTLTextureUsageShaderRead;
+	if (mipLevels > 1)
+		td.usage |= MTLTextureUsageRenderTarget;	// needed by generateMipmaps
+	id<MTLTexture> texture = [ctx->getDevice() newTextureWithDescriptor:td];
+	if (texture == nil)
+		return nullptr;
+	return (Handle)CFBridgingRetain(texture);
+}
+
+void uploadTextureLevel(Handle handle, int level, int width, int height, const void *data, size_t bytesPerRow)
+{
+	if (handle == nullptr || data == nullptr)
+		return;
+	id<MTLTexture> texture = (__bridge id<MTLTexture>)handle;
+	[texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:level withBytes:data bytesPerRow:bytesPerRow];
+}
+
+void generateMipmaps(Handle handle)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (handle == nullptr || ctx == nullptr)
+		return;
+	id<MTLTexture> texture = (__bridge id<MTLTexture>)handle;
+	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
+	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+	[blit generateMipmapsForTexture:texture];
+	[blit endEncoding];
+	[cb commit];
+}
+
+void releaseHandle(Handle handle)
+{
+	if (handle == nullptr)
+		return;
+	id object = CFBridgingRelease(handle);
+	object = nil;
+}
+
+bool beginGameFrame(int width, int height, bool clear)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
+		return false;
+	endGameFrame();
+	if (g->gameColor == nil || g->gameWidth != width || g->gameHeight != height)
+	{
+		if (!createGameTargets(width, height))
+			return false;
+		clear = true;
+	}
+	g->commandBuffer = [ctx->getQueue() commandBuffer];
+	if (g->commandBuffer == nil)
+		return false;
+
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = g->gameColor;
+	rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	rp.depthAttachment.texture = g->gameDepth;
+	rp.depthAttachment.loadAction = MTLLoadActionClear;
+	rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+	rp.depthAttachment.clearDepth = 0.0;
+	rp.stencilAttachment.texture = g->gameDepth;
+	rp.stencilAttachment.loadAction = MTLLoadActionClear;
+	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	rp.stencilAttachment.clearStencil = 0;
+
+	g->encoder = [g->commandBuffer renderCommandEncoderWithDescriptor:rp];
+	if (g->encoder == nil) {
+		g->commandBuffer = nil;
+		return false;
+	}
+	MTLViewport viewport = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
+	[g->encoder setViewport:viewport];
+	[g->encoder setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
+	// Vulkan counter-clockwise front faces become clockwise once y is flipped to Metal's convention
+	[g->encoder setFrontFacingWinding:MTLWindingClockwise];
+	[g->encoder setFragmentTexture:g->dummy atIndex:0];
+	[g->encoder setFragmentSamplerState:getSampler(SamplerDesc()) atIndex:0];
+	g->statePipelineOk = true;
+	return true;
+}
+
+void endGameFrame()
+{
+	if (g == nullptr)
+		return;
+	if (g->encoder != nil) {
+		[g->encoder endEncoding];
+		g->encoder = nil;
+	}
+	if (g->commandBuffer != nil) {
+		[g->commandBuffer commit];
+		g->commandBuffer = nil;
+	}
+	g->vertexBuffer = nil;
+	g->indexBuffer = nil;
+}
+
+bool gameFrameActive() {
+	return g != nullptr && g->encoder != nil;
+}
+
+bool hasGameTarget() {
+	return g != nullptr && g->gameColor != nil;
+}
+
+void uploadGeometry(const void *vertices, size_t vertexBytes, const void *indices, size_t indexBytes)
+{
+	if (!gameFrameActive())
+		return;
+	id<MTLDevice> device = MetalContext::Instance()->getDevice();
+	g->vertexBuffer = vertexBytes != 0 ? [device newBufferWithBytes:vertices length:vertexBytes options:MTLResourceStorageModeShared] : nil;
+	g->indexBuffer = indexBytes != 0 ? [device newBufferWithBytes:indices length:indexBytes options:MTLResourceStorageModeShared] : nil;
+	if (g->vertexBuffer != nil)
+		[g->encoder setVertexBuffer:g->vertexBuffer offset:0 atIndex:0];
+}
+
+void setFrameUniforms(const VertexUniforms& vertex, const FragmentUniforms& fragment, Handle fogTexture, Handle paletteTexture)
+{
+	if (!gameFrameActive())
+		return;
+	[g->encoder setVertexBytes:&vertex length:sizeof(vertex) atIndex:1];
+	[g->encoder setFragmentBytes:&fragment length:sizeof(fragment) atIndex:0];
+	SamplerDesc fogSampler;
+	fogSampler.linear = true;
+	fogSampler.clampU = fogSampler.clampV = true;
+	SamplerDesc palSampler;
+	palSampler.clampU = palSampler.clampV = true;
+	[g->encoder setFragmentTexture:(fogTexture != nullptr ? (__bridge id<MTLTexture>)fogTexture : g->dummy) atIndex:1];
+	[g->encoder setFragmentSamplerState:getSampler(fogSampler) atIndex:1];
+	[g->encoder setFragmentTexture:(paletteTexture != nullptr ? (__bridge id<MTLTexture>)paletteTexture : g->dummy) atIndex:2];
+	[g->encoder setFragmentSamplerState:getSampler(palSampler) atIndex:2];
+}
+
+void setScissor(int x, int y, int width, int height)
+{
+	if (!gameFrameActive())
+		return;
+	// the scissor must stay inside the render target
+	if (x < 0) { width += x; x = 0; }
+	if (y < 0) { height += y; y = 0; }
+	if (x > g->gameWidth) x = g->gameWidth;
+	if (y > g->gameHeight) y = g->gameHeight;
+	if (width > g->gameWidth - x) width = g->gameWidth - x;
+	if (height > g->gameHeight - y) height = g->gameHeight - y;
+	if (width < 0) width = 0;
+	if (height < 0) height = 0;
+	[g->encoder setScissorRect:(MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height }];
+}
+
+void setPolyConstants(const PolyConstants& constants)
+{
+	if (!gameFrameActive())
+		return;
+	[g->encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:1];
+}
+
+void setState(const DrawState& state)
+{
+	if (!gameFrameActive())
+		return;
+	id<MTLRenderPipelineState> pipeline = getPipeline(state);
+	g->statePipelineOk = pipeline != nil;
+	if (pipeline == nil)
+		return;
+	[g->encoder setRenderPipelineState:pipeline];
+	[g->encoder setDepthStencilState:getDepthState(state)];
+	[g->encoder setCullMode:state.cullMode == 3 ? MTLCullModeBack : state.cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	[g->encoder setStencilReferenceValue:state.stencilMode == 2 ? 0x80 : 0];
+	g->triangleList = state.triangleList;
+}
+
+void bindTexture(Handle texture, const SamplerDesc& sampler)
+{
+	if (!gameFrameActive())
+		return;
+	[g->encoder setFragmentTexture:(texture != nullptr ? (__bridge id<MTLTexture>)texture : g->dummy) atIndex:0];
+	[g->encoder setFragmentSamplerState:getSampler(sampler) atIndex:0];
+}
+
+void drawIndexed(uint32_t firstIndex, uint32_t indexCount)
+{
+	if (!gameFrameActive() || !g->statePipelineOk || g->indexBuffer == nil || g->vertexBuffer == nil)
+		return;
+	if ((size_t)(firstIndex + indexCount) * 4 > g->indexBuffer.length)
+		return;
+	[g->encoder drawIndexedPrimitives:g->triangleList ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip
+						   indexCount:indexCount
+							indexType:MTLIndexTypeUInt32
+						  indexBuffer:g->indexBuffer
+					indexBufferOffset:(NSUInteger)firstIndex * 4];
+}
+
+bool beginScreenPass()
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr)
+		return false;
+	// make sure the offscreen frame is submitted before the drawable's command buffer
+	endGameFrame();
+	return ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1)) != nil;
+}
+
+bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int viewHeight,
+		const float *quad, bool rotate, bool nearest, bool ignoreAlpha)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr)
+		return false;
+	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle : g->gameColor;
+	if (texture == nil || viewWidth <= 0 || viewHeight <= 0)
+		return false;
+	// make sure the offscreen frame is submitted before the drawable's command buffer
+	endGameFrame();
+	id<MTLRenderCommandEncoder> encoder = ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1));
+	if (encoder == nil)
+		return false;
+	id<MTLRenderPipelineState> pipeline = getQuadPipeline(rotate, ignoreAlpha, ctx->getColorFormat());
+	if (pipeline == nil)
+		return false;
+	[encoder setRenderPipelineState:pipeline];
+	MTLViewport viewport = { (double)viewX, (double)viewY, (double)viewWidth, (double)viewHeight, 0.0, 1.0 };
+	[encoder setViewport:viewport];
+	int sx = viewX < 0 ? 0 : viewX;
+	int sy = viewY < 0 ? 0 : viewY;
+	int sw = viewWidth - (sx - viewX);
+	int sh = viewHeight - (sy - viewY);
+	if (sx + sw > ctx->getWidth()) sw = ctx->getWidth() - sx;
+	if (sy + sh > ctx->getHeight()) sh = ctx->getHeight() - sy;
+	if (sw <= 0 || sh <= 0)
+		return false;
+	[encoder setScissorRect:(MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh }];
+	[encoder setCullMode:MTLCullModeNone];
+	[encoder setVertexBytes:quad length:20 * sizeof(float) atIndex:0];
+	SamplerDesc sd;
+	sd.linear = !nearest;
+	sd.clampU = sd.clampV = true;
+	[encoder setFragmentTexture:texture atIndex:0];
+	[encoder setFragmentSamplerState:getSampler(sd) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	return true;
+}
+
+}	// namespace metal

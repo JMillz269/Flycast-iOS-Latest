@@ -2,20 +2,383 @@
 	Native Metal renderer for Flycast.
 	GPL-2.0-or-later, see metal_context.h
 
-	Phase 1: backend plumbing (context, ImGui driver, frame presentation, MSL library
-	compilation with function constants). Game geometry is parsed (TA) but not drawn yet.
+	Phase 2: opaque, punch-through and translucent lists (sorted and unsorted) with textures, GPU palettes,
+	fog, alpha test and dithering, drawn into an offscreen target that is presented through an
+	aspect-ratio-correct quad. 2D framebuffer screens (RenderFramebuffer) are presented the same way.
 
-	Plain C++ on purpose (see metal_bridge.h).
+	Not ported yet: render-to-texture, modifier volumes, framebuffer write-back (EmulateFramebuffer),
+	Naomi 2 and per-pixel sorting.
+
+	Plain C++ on purpose (see metal_rhi.h): everything touching Metal goes through metal_rhi.h.
 */
-#include "metal_bridge.h"
+#include "metal_rhi.h"
 #include "hw/pvr/Renderer_if.h"
 #include "hw/pvr/ta.h"
 #include "hw/pvr/ta_ctx.h"
+#include "hw/pvr/pvr_regs.h"
+#include "rend/TexCache.h"
+#include "rend/texconv.h"
+#include "rend/transform_matrix.h"
+#include "rend/sorter.h"
+#include "cfg/option.h"
 #include "wsi/context.h"
 #include "ui/gui.h"
 #include "ui/imgui_driver.h"
 #include "imgui.h"
 #include "log/Log.h"
+
+#include <glm/gtc/type_ptr.hpp>
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static_assert(sizeof(Vertex) == metal::kVertexStride, "Vertex layout changed, update the Metal vertex descriptor");
+
+// ---------------------------------------------------------------------------------------------
+// Textures
+// ---------------------------------------------------------------------------------------------
+
+class Texture final : public BaseTextureCacheData
+{
+public:
+	Texture(TSP tsp = {}, TCW tcw = {}, int area = 0) : BaseTextureCacheData(tsp, tcw, area) {}
+	Texture(Texture&& other) : BaseTextureCacheData(std::move(other)) {
+		std::swap(handle, other.handle);
+	}
+	~Texture() override {
+		metal::releaseHandle(handle);
+	}
+
+	void UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded = false) override;
+	std::string GetId() override {
+		char s[24];
+		snprintf(s, sizeof(s), "%p", (void *)this);
+		return s;
+	}
+	// 16-bit formats are decoded to RGBA8 by the texture converter
+	bool Force32BitTexture(TextureType type) const override { return true; }
+	bool Delete() override {
+		metal::releaseHandle(handle);
+		handle = nullptr;
+		return BaseTextureCacheData::Delete();
+	}
+	metal::Handle getHandle() const { return handle; }
+
+private:
+	metal::Handle handle = nullptr;
+};
+
+void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
+{
+	if (width <= 0 || height <= 0 || data == nullptr)
+		return;
+	int levels = 1;
+	if ((mipmapped || mipmapsIncluded) && width == height)
+	{
+		for (int m = width; m > 1; m >>= 1)
+			levels++;
+	}
+	else
+		mipmapsIncluded = false;
+
+	int bpp = tex_type == TextureType::_8 ? 1 : 4;
+	metal::TexFormat format = tex_type == TextureType::_8 ? metal::TexFormat::R8 : metal::TexFormat::RGBA8;
+
+	// Safety net: 16-bit data (not expected since Force32BitTexture is true)
+	std::vector<u32> converted;
+	if (tex_type == TextureType::_5551 || tex_type == TextureType::_565 || tex_type == TextureType::_4444)
+	{
+		size_t count = 0;
+		if (mipmapsIncluded)
+			for (int i = 0; i < levels; i++)
+				count += (size_t)1 << (2 * i);
+		else
+			count = (size_t)width * height;
+		converted.resize(count);
+		const u16 *src = (const u16 *)data;
+		for (size_t i = 0; i < count; i++)
+		{
+			const u32 p = src[i];
+			u32 r, g, b, a;
+			switch (tex_type)
+			{
+			case TextureType::_5551:
+				r = (p >> 11) & 0x1f; g = (p >> 6) & 0x1f; b = (p >> 1) & 0x1f; a = (p & 1) ? 255 : 0;
+				r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
+				break;
+			case TextureType::_565:
+				r = (p >> 11) & 0x1f; g = (p >> 5) & 0x3f; b = p & 0x1f; a = 255;
+				r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
+				break;
+			default:
+				r = (p >> 12) & 0xf; g = (p >> 8) & 0xf; b = (p >> 4) & 0xf; a = p & 0xf;
+				r *= 17; g *= 17; b *= 17; a *= 17;
+				break;
+			}
+			converted[i] = r | (g << 8) | (b << 16) | (a << 24);
+		}
+		data = (const u8 *)converted.data();
+		bpp = 4;
+		format = metal::TexFormat::RGBA8;
+	}
+
+	metal::Handle newHandle = metal::createTexture(width, height, levels, format);
+	if (newHandle == nullptr)
+		return;
+	if (mipmapsIncluded && levels > 1)
+	{
+		// levels are stored smallest first: 1x1, 2x2, ... width x width
+		const u8 *src = data;
+		for (int i = 0; i < levels; i++)
+		{
+			const int dim = 1 << i;
+			metal::uploadTextureLevel(newHandle, levels - 1 - i, dim, dim, src, (size_t)dim * bpp);
+			src += (size_t)dim * dim * bpp;
+		}
+	}
+	else
+	{
+		metal::uploadTextureLevel(newHandle, 0, width, height, data, (size_t)width * bpp);
+		if (levels > 1)
+			metal::generateMipmaps(newHandle);
+	}
+	// the old texture stays alive as long as in-flight command buffers reference it
+	metal::releaseHandle(handle);
+	handle = newHandle;
+}
+
+class TextureCache final : public BaseTextureCache<Texture>
+{
+public:
+	TextureCache() {
+		Texture::SetDirectXColorOrder(false);
+	}
+	void Cleanup() {
+		CollectCleanup();
+	}
+};
+
+// ---------------------------------------------------------------------------------------------
+// Drawer
+// ---------------------------------------------------------------------------------------------
+
+class MetalDrawer
+{
+public:
+	// Draws the whole frame into the game render target. Returns false if nothing could be drawn.
+	bool draw(rend_context *ctx, metal::Handle fogTexture, metal::Handle paletteTexture)
+	{
+		rendContext = ctx;
+		const int width = ctx->framebufferWidth;
+		const int height = ctx->framebufferHeight;
+		if (!metal::beginGameFrame(width, height, ctx->clearFramebuffer))
+			return false;
+
+		dithering = config::EmulateFramebuffer && ctx->fb_W_CTRL.fb_dither && ctx->fb_W_CTRL.fb_packmode <= 3;
+		metal::FragmentUniforms frag = makeFragmentUniforms();
+
+		matrices.CalcMatrices(ctx, width, height);
+		const Rect scissor = matrices.getBaseScissor();
+		baseScissor = scissor;
+
+		// Metal flat shading uses the first vertex
+		setFirstProvokingVertex(*ctx);
+
+		metal::VertexUniforms vtx;
+		memcpy(vtx.ndcMat, glm::value_ptr(matrices.GetNormalMatrix()), sizeof(vtx.ndcMat));
+
+		metal::uploadGeometry(ctx->verts.data(), ctx->verts.size() * sizeof(Vertex),
+				ctx->idx.data(), ctx->idx.size() * sizeof(u32));
+		metal::setFrameUniforms(vtx, frag, fogTexture, paletteTexture);
+		metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
+
+		RenderPass previous{};
+		for (size_t i = 0; i < ctx->render_passes.size(); i++)
+		{
+			const RenderPass& current = ctx->render_passes[i];
+			drawList(ListType_Opaque, false, ctx->global_param_op, previous.op_count, current.op_count);
+			drawList(ListType_Punch_Through, false, ctx->global_param_pt, previous.pt_count, current.pt_count);
+			// TODO modifier volumes (global_param_mvo)
+			if (current.autosort)
+			{
+				if (!config::PerStripSorting)
+					drawSorted(previous.sorted_tr_count, current.sorted_tr_count);
+				else
+					drawList(ListType_Translucent, true, ctx->global_param_tr, previous.tr_count, current.tr_count);
+			}
+			else
+				drawList(ListType_Translucent, false, ctx->global_param_tr, previous.tr_count, current.tr_count);
+			previous = current;
+		}
+		metal::endGameFrame();
+		rendContext = nullptr;
+		return true;
+	}
+
+private:
+	metal::FragmentUniforms makeFragmentUniforms()
+	{
+		metal::FragmentUniforms u{};
+		FOG_COL_VERT.getRGBColor(u.fogColVert);
+		FOG_COL_RAM.getRGBColor(u.fogColRam);
+		u.fogDensity = FOG_DENSITY.get() * config::ExtraDepthScale;
+		rendContext->fog_clamp_min.getRGBAColor(u.colorClampMin);
+		rendContext->fog_clamp_max.getRGBAColor(u.colorClampMax);
+		u.alphaTestValue = (PT_ALPHA_REF & 0xFF) / 255.0f;
+		if (dithering)
+		{
+			switch (rendContext->fb_W_CTRL.fb_packmode)
+			{
+			case 0: // 0555 KRGB 16 bit
+			case 3: // 1555 ARGB 16 bit
+				u.ditherDivisor[0] = u.ditherDivisor[1] = u.ditherDivisor[2] = 2.f;
+				break;
+			case 1: // 565 RGB 16 bit
+				u.ditherDivisor[0] = u.ditherDivisor[2] = 2.f;
+				u.ditherDivisor[1] = 4.f;
+				break;
+			case 2: // 4444 ARGB 16 bit
+				u.ditherDivisor[0] = u.ditherDivisor[1] = u.ditherDivisor[2] = 1.f;
+				break;
+			default:
+				break;
+			}
+			u.ditherDivisor[3] = 1.f;
+		}
+		return u;
+	}
+
+	void drawList(u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last)
+	{
+		if (first == last)
+			return;
+		const PolyParam *end = polys.data() + last;
+		for (const PolyParam *pp = &polys[first]; pp != end; pp++)
+			if (pp->count > 2)
+				drawPoly(listType, sortTriangles, *pp, pp->first, pp->count);
+	}
+
+	void drawSorted(u32 first, u32 last)
+	{
+		const std::vector<SortedTriangle>& polys = rendContext->sortedTriangles;
+		for (u32 idx = first; idx < last; idx++)
+			drawPoly(ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex],
+					polys[idx].first, polys[idx].count);
+		// TODO depth pass for multi-pass translucent depth mask (Cosmic Smash)
+	}
+
+	void drawPoly(u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
+	{
+		// Tile clipping
+		Rect clipRect;
+		const TileClipping tileClip = matrices.getTileClip(poly.tileclip, clipRect);
+		if (tileClip == TileClipping::Outside)
+			metal::setScissor(clipRect.origin.x, clipRect.origin.y, clipRect.size.x, clipRect.size.y);
+		else
+			metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
+
+		float trilinearAlpha = 1.f;
+		if (poly.tsp.FilterMode > 1 && poly.pcw.Texture && listType != ListType_Punch_Through && poly.tcw.MipMapped == 1)
+		{
+			trilinearAlpha = 0.25f * (poly.tsp.MipMapD & 0x3);
+			if (poly.tsp.FilterMode == 2)
+				// Trilinear pass A
+				trilinearAlpha = 1.f - trilinearAlpha;
+		}
+		int gpuPalette = poly.texture == nullptr || !poly.texture->gpuPalette ? 0 : poly.tsp.FilterMode + 1;
+		float paletteIndex = 0.f;
+		if (gpuPalette != 0)
+		{
+			if (config::TextureFiltering == 1)
+				gpuPalette = 1; // force nearest
+			else if (config::TextureFiltering == 2)
+				gpuPalette = 2; // force linear
+			if (poly.tcw.PixelFmt == PixelPal4)
+				paletteIndex = float(poly.tcw.PalSelect << 4) / 1023.f;
+			else
+				paletteIndex = float((poly.tcw.PalSelect >> 4) << 8) / 1023.f;
+		}
+
+		metal::PolyConstants pc{};
+		if (tileClip == TileClipping::Inside)
+		{
+			pc.clipTest[0] = (float)clipRect.origin.x;
+			pc.clipTest[1] = (float)clipRect.origin.y;
+			pc.clipTest[2] = (float)(clipRect.origin.x + clipRect.size.x);
+			pc.clipTest[3] = (float)(clipRect.origin.y + clipRect.size.y);
+		}
+		pc.trilinearAlpha = trilinearAlpha;
+		pc.paletteIndex = paletteIndex;
+		metal::setPolyConstants(pc);
+
+		metal::DrawState st;
+		st.gouraud = poly.pcw.Gouraud == 1;
+		st.alphaTest = listType == ListType_Punch_Through;
+		st.insideClip = (poly.tileclip >> 28) == 3;
+		st.useAlpha = poly.tsp.UseAlpha;
+		st.texture = poly.pcw.Texture;
+		st.ignoreTexAlpha = poly.tsp.IgnoreTexA || poly.tcw.PixelFmt == Pixel565;
+		st.offset = poly.pcw.Offset;
+		st.bumpmap = poly.tcw.PixelFmt == PixelBumpMap;
+		st.clamping = poly.tsp.ColorClamp;
+		st.trilinear = poly.pcw.Texture && poly.tsp.FilterMode > 1 && listType != ListType_Punch_Through && poly.tcw.MipMapped == 1;
+		st.dithering = dithering;
+		st.shaderInstr = poly.tsp.ShadInstr;
+		st.fog = config::Fog ? poly.tsp.FogCtrl : 2;
+		st.palette = gpuPalette;
+		st.srcBlend = poly.tsp.SrcInstr;
+		st.dstBlend = poly.tsp.DstInstr;
+		st.cullMode = poly.isp.CullMode;
+		if (listType == ListType_Punch_Through || sortTriangles)
+			st.depthFunc = 6; // greater or equal
+		else
+			st.depthFunc = poly.isp.DepthMode;
+		if (sortTriangles)
+			st.depthWrite = false;
+		else if (listType == ListType_Punch_Through)
+			// Z Write Disable seems to be ignored for punch-through.
+			st.depthWrite = true;
+		else
+			st.depthWrite = !poly.isp.ZWriteDis;
+		if (listType == ListType_Opaque || listType == ListType_Punch_Through)
+			st.stencilMode = poly.pcw.Shadow != 0 ? 2 : 1;
+		else
+			st.stencilMode = 0;
+		st.triangleList = sortTriangles && !config::PerStripSorting;
+		metal::setState(st);
+
+		if (poly.pcw.Texture)
+		{
+			TSP tsp = poly.tsp;
+			if (poly.texture != nullptr && poly.texture->gpuPalette)
+				tsp.FilterMode = 0;
+			else if (config::TextureFiltering == 1)
+				tsp.FilterMode = 0;
+			else if (config::TextureFiltering == 2)
+				tsp.FilterMode = 1;
+			metal::SamplerDesc sd;
+			sd.linear = tsp.FilterMode != 0;
+			sd.mipLinear = listType != ListType_Punch_Through && sd.linear;
+			sd.clampU = tsp.ClampU;
+			sd.clampV = tsp.ClampV;
+			sd.flipU = tsp.FlipU;
+			sd.flipV = tsp.FlipV;
+			const Texture *tex = static_cast<const Texture *>(poly.texture);
+			metal::bindTexture(tex != nullptr ? tex->getHandle() : nullptr, sd);
+		}
+		metal::drawIndexed(first, count);
+	}
+
+	rend_context *rendContext = nullptr;
+	TransformMatrix matrices;
+	Rect baseScissor;
+	bool dithering = false;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------------------------
 
 class MetalRenderer final : public Renderer
 {
@@ -23,13 +386,34 @@ public:
 	bool Init() override
 	{
 		NOTICE_LOG(RENDERER, "MetalRenderer::Init");
-		return metal::initShaders();
+		return metal::init();
 	}
 
 	void Term() override
 	{
-		metal::termShaders();
+		textureCache.Clear();
+		metal::releaseHandle(fogTexture);
+		fogTexture = nullptr;
+		metal::releaseHandle(paletteTexture);
+		paletteTexture = nullptr;
+		metal::releaseHandle(framebufferTexture);
+		framebufferTexture = nullptr;
+		metal::term();
 		rendContext = nullptr;
+	}
+
+	BaseTextureCacheData *GetTexture(TSP tsp, TCW tcw, int area = 0) override
+	{
+		Texture *tf = textureCache.getTextureCacheData(tsp, tcw, area);
+		//update if needed
+		if (tf->NeedsUpdate())
+		{
+			if (!tf->Update())
+				return nullptr;
+		}
+		else if (tf->IsCustomTextureAvailable())
+			tf->CheckCustomTexture();
+		return tf;
 	}
 
 	void Process(TA_context *ctx) override
@@ -37,20 +421,70 @@ public:
 		rendContext = &ctx->rend;
 		if (!ctx->rend.isRTT)
 			clearLastFrame = false;
+		if (resetTextureCache) {
+			textureCache.Clear();
+			resetTextureCache = false;
+		}
+		textureCache.Cleanup();
 		if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0 && GraphicsContext::Instance() != nullptr)
 			GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
-		resetTextureCache = false;
 		ta_parse(ctx, true);
+
+		checkFogTexture();
+		checkPaletteTexture();
 	}
 
-	bool Render() override {
-		// TODO: draw the opaque / punch-through / translucent passes
-		return !rendContext->isRTT;
+	bool Render() override
+	{
+		if (rendContext->isRTT)
+		{
+			// TODO render to texture
+			if (!rttWarned) {
+				WARN_LOG(RENDERER, "Metal: render-to-texture is not implemented yet");
+				rttWarned = true;
+			}
+			return false;
+		}
+		if (!drawer.draw(rendContext, fogTexture, paletteTexture))
+			return false;
+		frameWidth = rendContext->framebufferWidth;
+		frameHeight = rendContext->framebufferHeight;
+		aspectRatio = getOutputFramebufferAspectRatio();
+		framebufferRendered = false;
+		if (!renderLogged) {
+			NOTICE_LOG(RENDERER, "MetalRenderer: first game frame rendered (%d x %d)", frameWidth, frameHeight);
+			renderLogged = true;
+		}
+		return true;
 	}
 
-	void RenderFramebuffer(const FramebufferInfo& info) override {
-		// TODO: present the emulated framebuffer (EmulateFramebuffer / 2D screens)
+	void RenderFramebuffer(const FramebufferInfo& info) override
+	{
 		rendContext = nullptr;
+		metal::releaseHandle(framebufferTexture);
+		framebufferTexture = nullptr;
+
+		if (info.fb_r_ctrl.fb_enable == 0 || info.vo_control.blank_video == 1)
+		{
+			// Video output disabled
+			u8 rgba[]{ (u8)info.vo_border_col._red, (u8)info.vo_border_col._green, (u8)info.vo_border_col._blue, 255 };
+			framebufferTexture = metal::createTexture(1, 1, 1, metal::TexFormat::RGBA8);
+			metal::uploadTextureLevel(framebufferTexture, 0, 1, 1, rgba, 4);
+			fbWidth = fbHeight = 1;
+		}
+		else
+		{
+			PixelBuffer<u32> pb;
+			int width;
+			int height;
+			ReadFramebuffer(info, pb, width, height);
+			framebufferTexture = metal::createTexture(width, height, 1, metal::TexFormat::RGBA8);
+			metal::uploadTextureLevel(framebufferTexture, 0, width, height, pb.data(), (size_t)width * 4);
+			fbWidth = width;
+			fbHeight = height;
+		}
+		framebufferRendered = true;
+		clearLastFrame = false;
 	}
 
 	bool RenderLastFrame() override {
@@ -61,11 +495,54 @@ public:
 	{
 		if (clearLastFrame)
 			return false;
-		// Distinct dark purple so it is obvious the Metal backend is presenting while the game pass is not ported yet
-		if (!metal::beginGameFrame(0.08, 0.0, 0.15, 1.0))
+		if (!metal::beginScreenPass())
 			return false;
+
+		metal::Handle texture = nullptr;
+		bool haveContent = false;
+		float ar = 4.f / 3.f;
+		int texWidth = 640;
+		int texHeight = 480;
+		if (framebufferRendered)
+		{
+			texture = framebufferTexture;
+			haveContent = texture != nullptr;
+			ar = getDCFramebufferAspectRatio();
+			texWidth = fbWidth;
+			texHeight = fbHeight;
+		}
+		else if (metal::hasGameTarget())
+		{
+			haveContent = true;
+			ar = aspectRatio;
+			texWidth = frameWidth;
+			texHeight = frameHeight;
+		}
+		if (haveContent)
+		{
+			const int width = settings.display.width;
+			const int height = settings.display.height;
+			float quad[20] = {
+				-1, -1, 0, 0, 0,
+				 1, -1, 0, 1, 0,
+				-1,  1, 0, 0, 1,
+				 1,  1, 0, 1, 1,
+			};
+			float shiftX, shiftY;
+			getVideoShift(shiftX, shiftY);
+			quad[0] = quad[10] = -1.f + shiftX * 2.f / texWidth;
+			quad[5] = quad[15] = quad[0] + 2;
+			quad[1] = quad[6] = -1.f + shiftY * 2.f / texHeight;
+			quad[11] = quad[16] = quad[1] + 2;
+
+			int dx = 0;
+			int dy = 0;
+			getWindowboxDimensions(width, height, ar, dx, dy, config::Rotate90);
+			metal::presentTexture(texture, dx, dy, width - dx * 2, height - dy * 2, quad,
+					config::Rotate90, !config::LinearInterpolation, false);
+		}
 		if (!presentLogged) {
-			NOTICE_LOG(RENDERER, "MetalRenderer: first game frame presented");
+			NOTICE_LOG(RENDERER, "MetalRenderer: first frame presented (content %d)", (int)haveContent);
 			presentLogged = true;
 		}
 		gui_draw_osd();
@@ -74,8 +551,45 @@ public:
 	}
 
 private:
+	void checkFogTexture()
+	{
+		if (fogTexture == nullptr)
+			updateFogTable = true;
+		if (!updateFogTable || !config::Fog)
+			return;
+		updateFogTable = false;
+		u8 texData[256];
+		MakeFogTexture(texData);
+		metal::releaseHandle(fogTexture);
+		fogTexture = metal::createTexture(128, 2, 1, metal::TexFormat::R8);
+		metal::uploadTextureLevel(fogTexture, 0, 128, 2, texData, 128);
+	}
+
+	void checkPaletteTexture()
+	{
+		if (paletteTexture != nullptr && !updatePalette)
+			return;
+		updatePalette = false;
+		metal::releaseHandle(paletteTexture);
+		paletteTexture = metal::createTexture(1024, 1, 1, metal::TexFormat::RGBA8);
+		metal::uploadTextureLevel(paletteTexture, 0, 1024, 1, palette32_ram, 1024 * 4);
+	}
+
 	rend_context *rendContext = nullptr;
+	TextureCache textureCache;
+	MetalDrawer drawer;
+	metal::Handle fogTexture = nullptr;
+	metal::Handle paletteTexture = nullptr;
+	metal::Handle framebufferTexture = nullptr;
+	bool framebufferRendered = false;
+	int frameWidth = 640;
+	int frameHeight = 480;
+	int fbWidth = 640;
+	int fbHeight = 480;
+	float aspectRatio = 4.f / 3.f;
+	bool renderLogged = false;
 	bool presentLogged = false;
+	bool rttWarned = false;
 };
 
 Renderer *rend_Metal() {

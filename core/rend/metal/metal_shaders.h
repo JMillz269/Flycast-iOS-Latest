@@ -285,8 +285,7 @@ fragment FragOut mainFragment(VtxOut in [[stage_in]], SHADE_ARGS)
 struct OitOpaqueOut
 {
 	float4 color   [[color(0)]];
-	float depthCopy [[color(1)]];	// read by the translucent pass for the manual depth test
-	float depth    [[depth(any)]];
+	float depth    [[depth(any)]];	// also read by the translucent pass for the manual depth test
 };
 
 // Opaque, punch-through and translucent depth passes, opaque colour pass
@@ -295,7 +294,6 @@ fragment OitOpaqueOut oitOpaqueFragment(VtxOut in [[stage_in]], SHADE_ARGS)
 	OitOpaqueOut out;
 	out.color = SHADE_CALL(in);
 	out.depth = depthFromW(in.uv.z);
-	out.depthCopy = out.depth;
 	return out;
 }
 
@@ -332,7 +330,7 @@ static uint getPolyIndex(Pixel p) { return p.seq_num & 0x3FFFFFFFu; }
 
 // Translucent polygons: append the shaded fragment to the pixel's linked list
 fragment void oitAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS,
-		texture2d<float> depthTex [[texture(3)]],
+		depth2d<float> depthTex [[texture(3)]],	// the opaque depth (this pass has no attachments)
 		device Pixel *pixels [[buffer(4)]],
 		device atomic_uint *pointers [[buffer(5)]],
 		device atomic_uint *counter [[buffer(6)]],
@@ -341,7 +339,7 @@ fragment void oitAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS,
 	const uint2 coords = uint2(in.position.xy);
 	const float depth = depthFromW(in.uv.z);
 	// Manual depth test against the opaque geometry
-	if (depth < depthTex.read(coords).r)
+	if (depth < depthTex.read(coords))
 		discard_fragment();
 	const float4 color = SHADE_CALL(in);
 

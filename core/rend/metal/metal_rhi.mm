@@ -50,7 +50,6 @@ struct State
 	bool oitAttachmentless = false;
 	id<MTLTexture> oitColor = nil;
 	id<MTLTexture> oitDepth = nil;
-	id<MTLTexture> oitDepthCopy = nil;
 	id<MTLBuffer> oitPixels = nil;
 	id<MTLBuffer> oitPointers = nil;
 	id<MTLBuffer> oitCounter = nil;
@@ -706,7 +705,6 @@ uint64_t pipelineKey(const DrawState& s)
 	k |= (uint64_t)((s.oitPass + 1) & 3) << 23;
 	k |= (uint64_t)s.shadowed << 25;
 	k |= (uint64_t)s.area1 << 26;
-	k |= (uint64_t)(s.oitPass >= 0 && s.depthWrite) << 27;
 	k |= (uint64_t)s.naomi2 << 28;
 	return k;
 }
@@ -733,7 +731,6 @@ DrawState stateFromKey(uint64_t k)
 	s.oitPass = (int)((k >> 23) & 3) - 1;
 	s.shadowed = (k >> 25) & 1;
 	s.area1 = (k >> 26) & 1;
-	s.depthWrite = (k >> 27) & 1;
 	s.naomi2 = (k >> 28) & 1;
 	return s;
 }
@@ -817,13 +814,6 @@ MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError 
 			ca.alphaBlendOperation = MTLBlendOperationAdd;
 			ca.writeMask = MTLColorWriteMaskAll;
 		}
-		if (s.oitPass >= 0)
-		{
-			// copy of the depth, for the manual depth test of the translucent fragments
-			d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-			d.colorAttachments[1].blendingEnabled = NO;
-			d.colorAttachments[1].writeMask = s.depthWrite ? MTLColorWriteMaskRed : MTLColorWriteMaskNone;
-		}
 	}
 	if (g->archive != nil)
 		d.binaryArchives = @[ g->archive ];
@@ -870,13 +860,6 @@ M4_API static id<MTLRenderPipelineState> m4CreatePipeline(const DrawState& s, NS
 
 	MTL4RenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
 	ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
-	if (s.oitPass >= 0)
-	{
-		MTL4RenderPipelineColorAttachmentDescriptor *depthCopy = d.colorAttachments[1];
-		depthCopy.pixelFormat = MTLPixelFormatR32Float;
-		depthCopy.blendingState = MTL4BlendStateDisabled;
-		depthCopy.writeMask = s.depthWrite ? MTLColorWriteMaskRed : MTLColorWriteMaskNone;
-	}
 	if (s.oitPass == 0)
 	{
 		ca.blendingState = MTL4BlendStateDisabled;
@@ -1364,7 +1347,7 @@ bool createGameTargets(int width, int height)
 	cd.storageMode = MTLStorageModePrivate;
 	MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kDepthStencilFormat
 			width:width height:height mipmapped:NO];
-	dd.usage = MTLTextureUsageRenderTarget;
+	dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;	// per-pixel mode reads the depth
 	dd.storageMode = MTLStorageModePrivate;
 	id<MTLTexture> color = [ctx->getDevice() newTextureWithDescriptor:cd];
 	id<MTLTexture> depth = [ctx->getDevice() newTextureWithDescriptor:dd];
@@ -1415,11 +1398,6 @@ id<MTLRenderPipelineState> makeModVolPipeline(int kind, bool oitLayout = false, 
 	{
 		ca.blendingEnabled = NO;
 		ca.writeMask = MTLColorWriteMaskNone;
-	}
-	if (oitLayout)
-	{
-		d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-		d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
 	}
 	id<MTLRenderPipelineState> pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
 	if (pipeline == nil)
@@ -1523,11 +1501,8 @@ static id<MTLRenderPipelineState> makeResolvePipeline(bool dithering)
 		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
 		d.vertexFunction = vs;
 		d.fragmentFunction = fs;
+		// colour only: the resolve pass doesn't touch the depth and stencil
 		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-		d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-		d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
-		d.depthAttachmentPixelFormat = kDepthStencilFormat;
-		d.stencilAttachmentPixelFormat = kDepthStencilFormat;
 		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
 	}
 	if (pipeline == nil)
@@ -1884,7 +1859,7 @@ bool beginTextureFrame(Handle target, int width, int height)
 		const int h = g->rttDepth == nil ? height : std::max(height, (int)g->rttDepth.height);
 		MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kDepthStencilFormat
 				width:w height:h mipmapped:NO];
-		dd.usage = MTLTextureUsageRenderTarget;
+		dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;	// per-pixel mode reads the depth
 		dd.storageMode = MTLStorageModePrivate;
 		retire(g->rttDepth);
 		g->rttDepth = [ctx->getDevice() newTextureWithDescriptor:dd];
@@ -2203,7 +2178,7 @@ static void bindFrameState()
 		if (g->oitTrParams != nil)
 			enc_setFragmentBuffer(g->oitTrParams, g->trParamsOffset, 7);
 		if (g->oitAttachmentless)
-			enc_setFragmentTexture(g->oitDepthCopy, 3);
+			enc_setFragmentTexture(g->oitDepth, 3);	// opaque depth, for the manual depth test
 	}
 	const int polyNumber = 0;
 	enc_setVertexBytes(&polyNumber, sizeof(polyNumber), 3);
@@ -2793,18 +2768,6 @@ bool presentDrawable(void *drawablePtr)
 static bool ensureOitResources(int width, int height)
 {
 	id<MTLDevice> device = MetalContext::Instance()->getDevice();
-	if (g->oitDepthCopy == nil || (int)g->oitDepthCopy.width != width || (int)g->oitDepthCopy.height != height)
-	{
-		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
-				width:width height:height mipmapped:NO];
-		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-		td.storageMode = MTLStorageModePrivate;
-		retire(g->oitDepthCopy);
-		g->oitDepthCopy = [device newTextureWithDescriptor:td];
-		if (g->oitDepthCopy == nil)
-			return false;
-		track(g->oitDepthCopy);
-	}
 	if (g->oitPointers == nil || width > g->oitStride || height > g->oitMaxHeight)
 	{
 		const int stride = std::max(width, g->oitStride);
@@ -2855,6 +2818,11 @@ static void setupEncoder(int width, int height)
 }
 
 // kind: 0 = first geometry pass (clears depth), 1 = later geometry / depth-only pass, 2 = resolve
+// What goes to memory between passes is the main cost of per-pixel mode at high resolutions (each pass
+// boundary writes the attachments out of tile memory and the next pass reads them back), so only what a
+// later pass needs is kept: the colour, and the depth (read by the translucent append pass and the later
+// render passes). The stencil only holds the current render pass's modifier volumes: never stored.
+// The resolve pass only blends into the colour and doesn't touch the depth.
 static bool startOitLayoutEncoder(int kind, bool clearColor)
 {
 	if (encActive())
@@ -2864,22 +2832,20 @@ static bool startOitLayoutEncoder(int kind, bool clearColor)
 	rp.colorAttachments[0].loadAction = kind == 0 && clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
 	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
 	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-	rp.colorAttachments[1].texture = g->oitDepthCopy;
-	rp.colorAttachments[1].loadAction = kind == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
-	rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
-	rp.colorAttachments[1].storeAction = MTLStoreActionStore;
-	rp.depthAttachment.texture = g->oitDepth;
-	rp.depthAttachment.loadAction = kind == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
-	rp.depthAttachment.clearDepth = 0.0;
-	rp.depthAttachment.storeAction = MTLStoreActionStore;
-	rp.stencilAttachment.texture = g->oitDepth;
-	// the stencil holds the modifier volumes of the current render pass only
-	rp.stencilAttachment.loadAction = kind == 2 ? MTLLoadActionLoad : MTLLoadActionClear;
-	rp.stencilAttachment.clearStencil = 0;
-	rp.stencilAttachment.storeAction = MTLStoreActionStore;
+	if (kind != 2)
+	{
+		rp.depthAttachment.texture = g->oitDepth;
+		rp.depthAttachment.loadAction = kind == 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+		rp.depthAttachment.clearDepth = 0.0;
+		rp.depthAttachment.storeAction = MTLStoreActionStore;
+		rp.stencilAttachment.texture = g->oitDepth;
+		rp.stencilAttachment.loadAction = MTLLoadActionClear;
+		rp.stencilAttachment.clearStencil = 0;
+		rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	}
 	if (!startRenderEncoder(rp))
 		return false;
-	g->oitLayout = true;
+	g->oitLayout = kind != 2;
 	g->oitAttachmentless = false;
 	setupEncoder(g->oitWidth, g->oitHeight);
 	return true;
@@ -2915,7 +2881,7 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 		{
 			MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kDepthStencilFormat
 					width:width height:height mipmapped:NO];
-			dd.usage = MTLTextureUsageRenderTarget;
+			dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;	// per-pixel mode reads the depth
 			dd.storageMode = MTLStorageModePrivate;
 			retire(g->rttDepth);
 			g->rttDepth = [device newTextureWithDescriptor:dd];
@@ -3054,7 +3020,6 @@ void oitResolve(bool dithering)
 	if (!startOitLayoutEncoder(2, false))
 		return;
 	enc_setPipeline(g->resolvePipelines[idx]);
-	enc_setDepthStencil(g->disabledDepthState);
 	enc_setCull(MTLCullModeNone);
 	g->statePipelineOk = false;
 	g->draws++;

@@ -131,8 +131,16 @@ bool MetalContext::beginFrame()
 			return false;
 		}
 		passDescriptor.colorAttachments[0].texture = drawable.texture;
+		waitedGameValue = 0;
 	}
 	return true;
+}
+
+id<MTLSharedEvent> MetalContext::getPresentEvent()
+{
+	if (presentEvent == nil)
+		presentEvent = [device newSharedEvent];
+	return presentEvent;
 }
 
 id<MTLRenderCommandEncoder> MetalContext::beginRenderPass(MTLClearColor clearColor)
@@ -142,6 +150,11 @@ id<MTLRenderCommandEncoder> MetalContext::beginRenderPass(MTLClearColor clearCol
 	if (!beginFrame())
 		return nil;
 	passDescriptor.colorAttachments[0].clearColor = clearColor;
+	// Wait for the latest Metal 4 game frame (set after this command buffer may have been created)
+	if (gameEvent != nil && gameValue > waitedGameValue) {
+		[commandBuffer encodeWaitForEvent:gameEvent value:gameValue];
+		waitedGameValue = gameValue;
+	}
 	encoder = [commandBuffer renderCommandEncoderWithDescriptor:passDescriptor];
 	return encoder;
 }
@@ -160,6 +173,8 @@ void MetalContext::present()
 		return;
 	endRenderPass();
 	[commandBuffer presentDrawable:drawable];
+	if (presentEvent != nil)
+		[commandBuffer encodeSignalEvent:presentEvent value:++presentValue];
 	[commandBuffer commit];
 	commandBuffer = nil;
 	drawable = nil;

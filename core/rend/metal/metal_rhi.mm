@@ -79,6 +79,34 @@ struct State
 	id<MTLRenderPipelineState> depthPassPipeline = nil;
 	id<MTLDepthStencilState> depthPassState = nil;
 	bool modVolInit = false;
+	// Metal 4 (iOS 26+, Apple A14 and newer): game rendering through MTL4 command buffers and argument tables
+	bool useM4 = false;
+	id encoder4 = nil;	// id<MTL4RenderCommandEncoder>
+	struct M4
+	{
+		id queue = nil;				// id<MTL4CommandQueue>
+		id commandBuffer = nil;		// id<MTL4CommandBuffer>, reused for every submission
+		id allocators[3] = {};		// id<MTL4CommandAllocator>, one per submission in flight
+		id vertexTable = nil;		// id<MTL4ArgumentTable>
+		id fragmentTable = nil;
+		id residency = nil;			// id<MTLResidencySet>: every resource the GPU uses must be in it
+		id<MTLSharedEvent> event = nil;	// signalled with the serial of each finished submission
+		uint64_t serial = 0;		// serial of the last submission
+		bool recording = false;
+		bool residencyDirty = false;
+		id<MTLBuffer> ring[3] = {};	// per-submission upload memory (geometry, uniforms)
+		size_t ringOffset = 0;
+		int slot = 0;
+		// Metal 4 command buffers don't keep resources alive: released objects wait here until the GPU is done
+		struct Retired { id object; uint64_t serial; bool tracked; };
+		std::vector<Retired> retired;
+	} m4;
+	NSUInteger vertexOffset = 0;
+	NSUInteger indexOffset = 0;
+	NSUInteger indexLength = 0;
+	NSUInteger modVolOffset = 0;
+	NSUInteger modVolLength = 0;
+	NSUInteger trParamsOffset = 0;
 	bool statePipelineOk = true;
 	bool triangleList = false;
 	std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;
@@ -116,6 +144,394 @@ constexpr int kStatFrames = 120;
 State *g = nullptr;
 
 constexpr MTLPixelFormat kDepthStencilFormat = MTLPixelFormatDepth32Float_Stencil8;
+constexpr int kInFlight = 3;
+
+// ---------------------------------------------------------------------------------------------
+// Metal 4 backend. Used for the game rendering (game target, render to texture, per-pixel passes) when
+// the device supports it. The drawable, the screen quad and ImGui stay on the classic queue
+// (MetalContext); the two queues are synchronised with shared events.
+// ---------------------------------------------------------------------------------------------
+#define M4_API API_AVAILABLE(ios(26.0), macos(26.0), tvos(26.0))
+
+M4_API static void m4Track(id resource)
+{
+	[(id<MTLResidencySet>)g->m4.residency addAllocation:(id<MTLAllocation>)resource];
+	g->m4.residencyDirty = true;
+}
+
+// Makes a new resource accessible to the Metal 4 queue
+static void track(id resource)
+{
+	if (g == nullptr || !g->useM4 || resource == nil)
+		return;
+	if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+		m4Track(resource);
+}
+
+// Releases an object once the GPU is done with it (immediately with classic Metal: its command buffers retain)
+static void retire(id object, bool tracked = true)
+{
+	if (g == nullptr || !g->useM4 || object == nil)
+		return;
+	g->m4.retired.push_back({ object, g->m4.serial + 1, tracked });
+}
+
+M4_API static void m4Reclaim()
+{
+	auto& m = g->m4;
+	const uint64_t done = m.event.signaledValue;
+	size_t kept = 0;
+	for (size_t i = 0; i < m.retired.size(); i++)
+	{
+		if (m.retired[i].serial <= done)
+		{
+			if (m.retired[i].tracked)
+			{
+				[(id<MTLResidencySet>)m.residency removeAllocation:(id<MTLAllocation>)m.retired[i].object];
+				m.residencyDirty = true;
+			}
+			m.retired[i].object = nil;
+		}
+		else
+			m.retired[kept++] = m.retired[i];
+	}
+	m.retired.resize(kept);
+}
+
+M4_API static void m4WaitFor(uint64_t serial)
+{
+	auto& m = g->m4;
+	for (int i = 0; i < 100 && m.event.signaledValue < serial; i++)
+		[m.event waitUntilSignaledValue:serial timeoutMS:20];
+}
+
+M4_API static bool m4Begin()
+{
+	auto& m = g->m4;
+	const uint64_t next = m.serial + 1;
+	if (next > (uint64_t)kInFlight)
+		m4WaitFor(next - kInFlight);	// the allocator and upload ring of that slot must be free
+	m4Reclaim();
+	m.slot = (int)(next % kInFlight);
+	[(id<MTL4CommandAllocator>)m.allocators[m.slot] reset];
+	[(id<MTL4CommandBuffer>)m.commandBuffer beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)m.allocators[m.slot]];
+	m.ringOffset = 0;
+	m.recording = true;
+	return true;
+}
+
+M4_API static void m4Submit()
+{
+	auto& m = g->m4;
+	if (!m.recording)
+		return;
+	id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)m.commandBuffer;
+	[cb endCommandBuffer];
+	if (m.residencyDirty)
+	{
+		[(id<MTLResidencySet>)m.residency commit];
+		m.residencyDirty = false;
+	}
+	MetalContext *ctx = MetalContext::Instance();
+	id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)m.queue;
+	// don't overwrite the game target while the classic queue is still presenting the previous frame
+	[queue waitForEvent:ctx->getPresentEvent() value:ctx->getPresentValue()];
+	[queue commit:&cb count:1];
+	m.serial++;
+	[queue signalEvent:m.event value:m.serial];
+	// the next presentation waits for this submission
+	ctx->setGameFrameSync(m.event, m.serial);
+	m.recording = false;
+}
+
+// Upload memory of the current submission
+static void *ringAlloc(size_t size, id<MTLBuffer>& buffer, NSUInteger& offset)
+{
+	auto& m = g->m4;
+	NSUInteger aligned = (m.ringOffset + 255) & ~(NSUInteger)255;
+	id<MTLBuffer> ring = m.ring[m.slot];
+	if (ring == nil || aligned + size > ring.length)
+	{
+		const NSUInteger newSize = std::max<NSUInteger>(ring != nil ? ring.length * 2 : 8 * 1024 * 1024, size + 256);
+		if (ring != nil)
+			retire(ring);
+		ring = [MetalContext::Instance()->getDevice() newBufferWithLength:newSize
+				options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+		if (ring == nil)
+			return nullptr;
+		track(ring);
+		m.ring[m.slot] = ring;
+		aligned = 0;
+	}
+	buffer = ring;
+	offset = aligned;
+	m.ringOffset = aligned + size;
+	return (uint8_t *)ring.contents + aligned;
+}
+
+M4_API static MTL4RenderPassDescriptor *m4PassDescriptor(MTLRenderPassDescriptor *rp)
+{
+	MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+	for (int i = 0; i < 2; i++)
+		if (rp.colorAttachments[i].texture != nil)
+			d.colorAttachments[i] = rp.colorAttachments[i];
+	if (rp.depthAttachment.texture != nil)
+		d.depthAttachment = rp.depthAttachment;
+	if (rp.stencilAttachment.texture != nil)
+		d.stencilAttachment = rp.stencilAttachment;
+	if (rp.renderTargetWidth != 0)
+	{
+		d.renderTargetWidth = rp.renderTargetWidth;
+		d.renderTargetHeight = rp.renderTargetHeight;
+		d.defaultRasterSampleCount = rp.defaultRasterSampleCount;
+	}
+	return d;
+}
+
+// (a macro: the MTLStages type only exists on iOS 26)
+#define kAllGraphicsStages (MTLStageVertex | MTLStageFragment | MTLStageBlit)
+
+M4_API static bool m4StartRenderEncoder(MTLRenderPassDescriptor *rp)
+{
+	id<MTL4RenderCommandEncoder> enc = [(id<MTL4CommandBuffer>)g->m4.commandBuffer renderCommandEncoderWithDescriptor:m4PassDescriptor(rp)];
+	if (enc == nil)
+		return false;
+	// Metal 4 doesn't track hazards: wait for everything earlier on the queue (render targets, lists, copies)
+	[enc barrierAfterQueueStages:kAllGraphicsStages beforeStages:(MTLStageVertex | MTLStageFragment)
+			visibilityOptions:MTL4VisibilityOptionDevice];
+	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.vertexTable atStages:MTLRenderStageVertex];
+	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.fragmentTable atStages:MTLRenderStageFragment];
+	g->encoder4 = enc;
+	return true;
+}
+
+M4_API static id<MTL4ComputeCommandEncoder> m4StartCopyEncoder()
+{
+	id<MTL4ComputeCommandEncoder> enc = [(id<MTL4CommandBuffer>)g->m4.commandBuffer computeCommandEncoder];
+	[enc barrierAfterQueueStages:kAllGraphicsStages beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+	return enc;
+}
+
+#define E4 ((id<MTL4RenderCommandEncoder>)g->encoder4)
+#define VT4 ((id<MTL4ArgumentTable>)g->m4.vertexTable)
+#define FT4 ((id<MTL4ArgumentTable>)g->m4.fragmentTable)
+
+M4_API static void m4SetBytes(id<MTL4ArgumentTable> table, const void *data, size_t length, NSUInteger index)
+{
+	id<MTLBuffer> buffer = nil;
+	NSUInteger offset = 0;
+	void *dst = ringAlloc(length, buffer, offset);
+	if (dst == nullptr)
+		return;
+	memcpy(dst, data, length);
+	[table setAddress:buffer.gpuAddress + offset atIndex:index];
+}
+
+// ---- encoder wrapper: same calls for classic Metal and Metal 4 ----
+#define IF_M4(m4code, classic) \
+	do { if (g->useM4) { if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) { m4code; } } else { classic; } } while (0)
+
+static bool encActive() {
+	return g != nullptr && (g->encoder != nil || g->encoder4 != nil);
+}
+static void enc_setPipeline(id<MTLRenderPipelineState> p) {
+	IF_M4([E4 setRenderPipelineState:p], [g->encoder setRenderPipelineState:p]);
+}
+static void enc_setDepthStencil(id<MTLDepthStencilState> st) {
+	IF_M4([E4 setDepthStencilState:st], [g->encoder setDepthStencilState:st]);
+}
+static void enc_setStencilRef(uint32_t v) {
+	IF_M4([E4 setStencilReferenceValue:v], [g->encoder setStencilReferenceValue:v]);
+}
+static void enc_setCull(MTLCullMode m) {
+	IF_M4([E4 setCullMode:m], [g->encoder setCullMode:m]);
+}
+static void enc_setViewport(MTLViewport v) {
+	IF_M4([E4 setViewport:v], [g->encoder setViewport:v]);
+}
+static void enc_setScissor(MTLScissorRect r) {
+	IF_M4([E4 setScissorRect:r], [g->encoder setScissorRect:r]);
+}
+static void enc_setWinding(MTLWinding w) {
+	IF_M4([E4 setFrontFacingWinding:w], [g->encoder setFrontFacingWinding:w]);
+}
+static void enc_setVertexBuffer(id<MTLBuffer> b, NSUInteger offset, NSUInteger index) {
+	IF_M4([VT4 setAddress:b.gpuAddress + offset atIndex:index], [g->encoder setVertexBuffer:b offset:offset atIndex:index]);
+}
+static void enc_setVertexBytes(const void *data, size_t length, NSUInteger index) {
+	IF_M4(m4SetBytes(VT4, data, length, index), [g->encoder setVertexBytes:data length:length atIndex:index]);
+}
+static void enc_setFragmentBytes(const void *data, size_t length, NSUInteger index) {
+	IF_M4(m4SetBytes(FT4, data, length, index), [g->encoder setFragmentBytes:data length:length atIndex:index]);
+}
+static void enc_setFragmentBuffer(id<MTLBuffer> b, NSUInteger offset, NSUInteger index) {
+	IF_M4([FT4 setAddress:b.gpuAddress + offset atIndex:index], [g->encoder setFragmentBuffer:b offset:offset atIndex:index]);
+}
+static void enc_setFragmentTexture(id<MTLTexture> t, NSUInteger index) {
+	IF_M4([FT4 setTexture:t.gpuResourceID atIndex:index], [g->encoder setFragmentTexture:t atIndex:index]);
+}
+static void enc_setFragmentSampler(id<MTLSamplerState> s, NSUInteger index) {
+	IF_M4([FT4 setSamplerState:s.gpuResourceID atIndex:index], [g->encoder setFragmentSamplerState:s atIndex:index]);
+}
+static void enc_drawIndexed(MTLPrimitiveType type, NSUInteger count, id<MTLBuffer> indexBuffer, NSUInteger byteOffset) {
+	IF_M4([E4 drawIndexedPrimitives:type indexCount:count indexType:MTLIndexTypeUInt32
+			indexBuffer:indexBuffer.gpuAddress + byteOffset indexBufferLength:count * 4],
+		[g->encoder drawIndexedPrimitives:type indexCount:count indexType:MTLIndexTypeUInt32
+			indexBuffer:indexBuffer indexBufferOffset:byteOffset]);
+}
+static void enc_draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count) {
+	IF_M4([E4 drawPrimitives:type vertexStart:start vertexCount:count],
+		[g->encoder drawPrimitives:type vertexStart:start vertexCount:count]);
+}
+static void enc_end()
+{
+	if (g->encoder4 != nil) {
+		IF_M4([E4 endEncoding], (void)0);
+		g->encoder4 = nil;
+	}
+	if (g->encoder != nil) {
+		[g->encoder endEncoding];
+		g->encoder = nil;
+	}
+}
+
+// Starts a render encoder on the current command buffer
+static bool startRenderEncoder(MTLRenderPassDescriptor *rp)
+{
+	if (encActive())
+		enc_end();
+	if (g->useM4)
+	{
+		bool ok = false;
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			ok = m4StartRenderEncoder(rp);
+		return ok;
+	}
+	g->encoder = [g->commandBuffer renderCommandEncoderWithDescriptor:rp];
+	return g->encoder != nil;
+}
+
+static bool commandBufferActive() {
+	return g->useM4 ? g->m4.recording : g->commandBuffer != nil;
+}
+
+// Starts recording a command buffer for game rendering
+static bool beginCommandBuffer()
+{
+	if (g->useM4)
+	{
+		bool ok = false;
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			ok = m4Begin();
+		return ok;
+	}
+	g->commandBuffer = [MetalContext::Instance()->getQueue() commandBuffer];
+	return g->commandBuffer != nil;
+}
+
+// ---- copy operations on the current command buffer (no render encoder may be open) ----
+static void encodeFillBuffer(id<MTLBuffer> buffer, NSRange range, uint8_t value)
+{
+	if (encActive())
+		enc_end();
+	if (g->useM4) {
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) {
+			id<MTL4ComputeCommandEncoder> enc = m4StartCopyEncoder();
+			[enc fillBuffer:buffer range:range value:value];
+			[enc endEncoding];
+		}
+		return;
+	}
+	id<MTLBlitCommandEncoder> blit = [g->commandBuffer blitCommandEncoder];
+	[blit fillBuffer:buffer range:range value:value];
+	[blit endEncoding];
+}
+
+static void encodeGenerateMipmaps(const std::vector<id<MTLTexture>>& textures)
+{
+	if (encActive())
+		enc_end();
+	if (g->useM4) {
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) {
+			id<MTL4ComputeCommandEncoder> enc = m4StartCopyEncoder();
+			for (id<MTLTexture> texture : textures)
+				[enc generateMipmapsForTexture:texture];
+			[enc endEncoding];
+		}
+		return;
+	}
+	id<MTLBlitCommandEncoder> blit = [g->commandBuffer blitCommandEncoder];
+	for (id<MTLTexture> texture : textures)
+		[blit generateMipmapsForTexture:texture];
+	[blit endEncoding];
+}
+
+static void encodeTextureToBuffer(id<MTLTexture> texture, int width, int height, id<MTLBuffer> buffer)
+{
+	if (encActive())
+		enc_end();
+	const NSUInteger bytesPerRow = (NSUInteger)width * 4;
+	if (g->useM4) {
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) {
+			id<MTL4ComputeCommandEncoder> enc = m4StartCopyEncoder();
+			[enc copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+					  sourceSize:MTLSizeMake(width, height, 1) toBuffer:buffer destinationOffset:0
+		  destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * height];
+			[enc endEncoding];
+		}
+		return;
+	}
+	id<MTLBlitCommandEncoder> blit = [g->commandBuffer blitCommandEncoder];
+	[blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			   sourceSize:MTLSizeMake(width, height, 1) toBuffer:buffer destinationOffset:0
+	  destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * height];
+	[blit endEncoding];
+}
+
+M4_API static bool m4Init(id<MTLDevice> device)
+{
+	auto& m = g->m4;
+	if (![device supportsFamily:MTLGPUFamilyMetal4])
+		return false;
+	m.queue = [device newMTL4CommandQueue];
+	m.commandBuffer = [device newCommandBuffer];
+	for (int i = 0; i < kInFlight; i++)
+		m.allocators[i] = [device newCommandAllocator];
+	NSError *error = nil;
+	MTL4ArgumentTableDescriptor *vd = [MTL4ArgumentTableDescriptor new];
+	vd.maxBufferBindCount = 4;
+	vd.initializeBindings = YES;
+	m.vertexTable = [device newArgumentTableWithDescriptor:vd error:&error];
+	MTL4ArgumentTableDescriptor *fd = [MTL4ArgumentTableDescriptor new];
+	fd.maxBufferBindCount = 9;
+	fd.maxTextureBindCount = 4;
+	fd.maxSamplerStateBindCount = 3;
+	fd.initializeBindings = YES;
+	m.fragmentTable = [device newArgumentTableWithDescriptor:fd error:&error];
+	MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+	rd.label = @"flycast";
+	m.residency = [device newResidencySetWithDescriptor:rd error:&error];
+	m.event = [device newSharedEvent];
+	if (m.queue == nil || m.commandBuffer == nil || m.vertexTable == nil || m.fragmentTable == nil || m.residency == nil || m.event == nil)
+	{
+		WARN_LOG(RENDERER, "Metal: Metal 4 setup failed, using classic Metal: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return false;
+	}
+	for (int i = 0; i < kInFlight; i++)
+		if (m.allocators[i] == nil)
+			return false;
+	[(id<MTL4CommandQueue>)m.queue addResidencySet:(id<MTLResidencySet>)m.residency];
+	return true;
+}
+
+M4_API static void m4Term()
+{
+	auto& m = g->m4;
+	if (m.recording)
+		m4Submit();
+	m4WaitFor(m.serial);
+	m.retired.clear();
+}
 
 void setBool(MTLFunctionConstantValues *cv, bool value, NSUInteger index) {
 	[cv setConstantValue:&value type:MTLDataTypeBool atIndex:index];
@@ -489,6 +905,7 @@ id<MTLSamplerState> getSampler(const SamplerDesc& sd)
 	d.tAddressMode = sd.clampV ? MTLSamplerAddressModeClampToEdge
 			: sd.flipV ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
 	d.maxAnisotropy = aniso;
+	d.supportArgumentBuffers = YES;	// needed for Metal 4 argument tables
 	id<MTLSamplerState> state = [MetalContext::Instance()->getDevice() newSamplerStateWithDescriptor:d];
 	g->samplers[key] = state;
 	return state;
@@ -542,6 +959,10 @@ bool createGameTargets(int width, int height)
 		ERROR_LOG(RENDERER, "Metal: can't create the %d x %d game render target", width, height);
 		return false;
 	}
+	retire(g->gameColor);
+	retire(g->gameDepth);
+	track(color);
+	track(depth);
 	g->gameColor = color;
 	g->gameDepth = depth;
 	g->gameWidth = width;
@@ -694,6 +1115,9 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 		return false;
 	term();
 	g = new State();
+	if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+		g->useM4 = m4Init(ctx->getDevice());
+	NOTICE_LOG(RENDERER, "Metal: game rendering uses %s", g->useM4 ? "the Metal 4 API" : "classic Metal");
 
 	NSError *error = nil;
 	MTLCompileOptions *options = [MTLCompileOptions new];
@@ -746,6 +1170,7 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	g->dummy = [ctx->getDevice() newTextureWithDescriptor:td];
 	const uint32_t white = 0xFFFFFFFF;
 	[g->dummy replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&white bytesPerRow:4];
+	track(g->dummy);
 
 	NOTICE_LOG(RENDERER, "Metal: MSL library compiled");
 	openPipelineCache();
@@ -758,6 +1183,10 @@ void term()
 	if (g == nullptr)
 		return;
 	endGameFrame();
+	if (g->useM4) {
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			m4Term();
+	}
 	g->stopPreload = true;
 	if (g->preloadGroup != nil)
 		dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_FOREVER);	// the loop stops at the next pipeline
@@ -782,6 +1211,7 @@ Handle createTexture(int width, int height, int mipLevels, TexFormat format)
 	if (texture == nil)
 		return nullptr;
 	g->textureUploads++;
+	track(texture);
 	return (Handle)CFBridgingRetain(texture);
 }
 
@@ -812,17 +1242,12 @@ void notePresentTime(double milliseconds)
 		g->presentMs += milliseconds;
 }
 
+// Generates the pending mipmaps at the start of the frame's command buffer
 static void flushMipmaps()
 {
-	MetalContext *ctx = MetalContext::Instance();
-	if (g->pendingMipmaps.empty() || ctx == nullptr)
+	if (g->pendingMipmaps.empty() || !commandBufferActive())
 		return;
-	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	for (id<MTLTexture> texture : g->pendingMipmaps)
-		[blit generateMipmapsForTexture:texture];
-	[blit endEncoding];
-	[cb commit];
+	encodeGenerateMipmaps(g->pendingMipmaps);
 	g->mipmapTextures += (int)g->pendingMipmaps.size();
 	g->pendingMipmaps.clear();
 }
@@ -832,6 +1257,7 @@ void releaseHandle(Handle handle)
 	if (handle == nullptr)
 		return;
 	id object = CFBridgingRelease(handle);
+	retire(object);
 	object = nil;
 }
 
@@ -865,6 +1291,7 @@ Handle createRenderTexture(int width, int height)
 	id<MTLTexture> texture = [ctx->getDevice() newTextureWithDescriptor:td];
 	if (texture == nil)
 		return nullptr;
+	track(texture);
 	return (Handle)CFBridgingRetain(texture);
 }
 
@@ -882,9 +1309,11 @@ bool beginTextureFrame(Handle target, int width, int height)
 				width:w height:h mipmapped:NO];
 		dd.usage = MTLTextureUsageRenderTarget;
 		dd.storageMode = MTLStorageModePrivate;
+		retire(g->rttDepth);
 		g->rttDepth = [ctx->getDevice() newTextureWithDescriptor:dd];
 		if (g->rttDepth == nil)
 			return false;
+		track(g->rttDepth);
 	}
 	g->currentIsRtt = true;
 	return beginFrameInto((__bridge id<MTLTexture>)target, g->rttDepth, width, height, true);
@@ -903,26 +1332,35 @@ bool readRenderTexture(Handle handle, int width, int height, void *dst)
 	id<MTLBuffer> buffer = [ctx->getDevice() newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared];
 	if (buffer == nil)
 		return false;
-	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-	[blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-			   sourceSize:MTLSizeMake(width, height, 1) toBuffer:buffer destinationOffset:0
-	  destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * height];
-	[blit endEncoding];
-	[cb commit];
-	[cb waitUntilCompleted];
+	if (g->useM4)
+	{
+		track(buffer);
+		if (!beginCommandBuffer())
+			return false;
+		encodeTextureToBuffer(texture, width, height, buffer);
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) {
+			m4Submit();
+			m4WaitFor(g->m4.serial);
+		}
+		memcpy(dst, buffer.contents, bytesPerRow * height);
+		retire(buffer);
+		return true;
+	}
+	g->commandBuffer = [ctx->getQueue() commandBuffer];
+	encodeTextureToBuffer(texture, width, height, buffer);
+	[g->commandBuffer commit];
+	[g->commandBuffer waitUntilCompleted];
+	g->commandBuffer = nil;
 	memcpy(dst, buffer.contents, bytesPerRow * height);
 	return true;
 }
 
 static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width, int height, bool clear)
 {
-	MetalContext *ctx = MetalContext::Instance();
 	g->frameStart = std::chrono::steady_clock::now();
-	flushMipmaps();
-	g->commandBuffer = [ctx->getQueue() commandBuffer];
-	if (g->commandBuffer == nil)
+	if (!beginCommandBuffer())
 		return false;
+	flushMipmaps();
 
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = color;
@@ -938,22 +1376,21 @@ static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width
 	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
 	rp.stencilAttachment.clearStencil = 0;
 
-	g->encoder = [g->commandBuffer renderCommandEncoderWithDescriptor:rp];
-	if (g->encoder == nil) {
-		g->commandBuffer = nil;
+	if (!startRenderEncoder(rp)) {
+		endGameFrame();
 		return false;
 	}
 	g->targetWidth = width;
 	g->targetHeight = height;
 	MTLViewport viewport = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
-	[g->encoder setViewport:viewport];
-	[g->encoder setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
+	enc_setViewport(viewport);
+	enc_setScissor((MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height });
 	// Same as the Vulkan renderer (counter-clockwise). The vertex shader's y flip only compensates for
 	// Metal's y-up NDC: the triangles end up at the same window positions, and both APIs determine the
 	// winding in window coordinates.
-	[g->encoder setFrontFacingWinding:MTLWindingCounterClockwise];
-	[g->encoder setFragmentTexture:g->dummy atIndex:0];
-	[g->encoder setFragmentSamplerState:getSampler(SamplerDesc()) atIndex:0];
+	enc_setWinding(MTLWindingCounterClockwise);
+	enc_setFragmentTexture(g->dummy, 0);
+	enc_setFragmentSampler(getSampler(SamplerDesc()), 0);
 	g->statePipelineOk = true;
 	return true;
 }
@@ -962,22 +1399,28 @@ void endGameFrame()
 {
 	if (g == nullptr)
 		return;
-	if (g->encoder != nil) {
-		[g->encoder endEncoding];
-		g->encoder = nil;
-	}
-	if (g->commandBuffer != nil) {
-		State *state = g;
-		[g->commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-			if (g != state)
-				return;
-			const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-			double expected = state->gpuMs.load();
-			while (!state->gpuMs.compare_exchange_weak(expected, expected + ms)) {}
-			state->gpuFrames++;
-		}];
-		[g->commandBuffer commit];
-		g->commandBuffer = nil;
+	if (encActive())
+		enc_end();
+	if (commandBufferActive()) {
+		if (g->useM4)
+		{
+			if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+				m4Submit();
+		}
+		else
+		{
+			State *state = g;
+			[g->commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+				if (g != state)
+					return;
+				const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+				double expected = state->gpuMs.load();
+				while (!state->gpuMs.compare_exchange_weak(expected, expected + ms)) {}
+				state->gpuFrames++;
+			}];
+			[g->commandBuffer commit];
+			g->commandBuffer = nil;
+		}
 		g->encodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g->frameStart).count();
 		if (g->currentIsRtt)
 			g->rttPasses++;
@@ -990,8 +1433,8 @@ void endGameFrame()
 			int presents = 0;
 			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			INFO_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d",
-					g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
+			INFO_LOG(RENDERER, "Metal perf (%s): %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d",
+					g->useM4 ? "Metal 4" : "classic", g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
 					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
 					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
 					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight);
@@ -1014,7 +1457,7 @@ void endGameFrame()
 }
 
 bool gameFrameActive() {
-	return g != nullptr && g->encoder != nil;
+	return encActive();
 }
 
 bool hasGameTarget() {
@@ -1025,50 +1468,72 @@ void uploadGeometry(const void *vertices, size_t vertexBytes, const void *indice
 {
 	if (!gameFrameActive())
 		return;
-	id<MTLDevice> device = MetalContext::Instance()->getDevice();
-	g->vertexBuffer = vertexBytes != 0 ? [device newBufferWithBytes:vertices length:vertexBytes options:MTLResourceStorageModeShared] : nil;
-	g->indexBuffer = indexBytes != 0 ? [device newBufferWithBytes:indices length:indexBytes options:MTLResourceStorageModeShared] : nil;
+	g->vertexBuffer = nil;
+	g->indexBuffer = nil;
+	g->vertexOffset = g->indexOffset = g->indexLength = 0;
+	if (g->useM4)
+	{
+		// Metal 4: per-submission upload ring (resident, recycled once the GPU is done)
+		if (vertexBytes != 0) {
+			void *dst = ringAlloc(vertexBytes, g->vertexBuffer, g->vertexOffset);
+			if (dst != nullptr) memcpy(dst, vertices, vertexBytes);
+			else g->vertexBuffer = nil;
+		}
+		if (indexBytes != 0) {
+			void *dst = ringAlloc(indexBytes, g->indexBuffer, g->indexOffset);
+			if (dst != nullptr) memcpy(dst, indices, indexBytes);
+			else g->indexBuffer = nil;
+		}
+	}
+	else
+	{
+		id<MTLDevice> device = MetalContext::Instance()->getDevice();
+		g->vertexBuffer = vertexBytes != 0 ? [device newBufferWithBytes:vertices length:vertexBytes options:MTLResourceStorageModeShared] : nil;
+		g->indexBuffer = indexBytes != 0 ? [device newBufferWithBytes:indices length:indexBytes options:MTLResourceStorageModeShared] : nil;
+	}
+	if (g->indexBuffer != nil)
+		g->indexLength = indexBytes;
 	if (g->vertexBuffer != nil)
-		[g->encoder setVertexBuffer:g->vertexBuffer offset:0 atIndex:0];
+		enc_setVertexBuffer(g->vertexBuffer, g->vertexOffset, 0);
 }
 
 // Binds the frame's geometry, uniforms and tables on the current encoder
 static void bindFrameState()
 {
 	if (g->vertexBuffer != nil)
-		[g->encoder setVertexBuffer:g->vertexBuffer offset:0 atIndex:0];
+		enc_setVertexBuffer(g->vertexBuffer, g->vertexOffset, 0);
 	if (g->modVolBuffer != nil)
-		[g->encoder setVertexBuffer:g->modVolBuffer offset:0 atIndex:2];
+		enc_setVertexBuffer(g->modVolBuffer, g->modVolOffset, 2);
 	if (g->frameUniformsSet)
 	{
-		[g->encoder setVertexBytes:&g->vtxUniforms length:sizeof(g->vtxUniforms) atIndex:1];
-		[g->encoder setFragmentBytes:&g->fragUniforms length:sizeof(g->fragUniforms) atIndex:0];
+		enc_setVertexBytes(&g->vtxUniforms, sizeof(g->vtxUniforms), 1);
+		enc_setFragmentBytes(&g->fragUniforms, sizeof(g->fragUniforms), 0);
 	}
 	SamplerDesc fogSampler;
 	fogSampler.linear = true;
 	fogSampler.clampU = fogSampler.clampV = true;
 	SamplerDesc palSampler;
 	palSampler.clampU = palSampler.clampV = true;
-	[g->encoder setFragmentTexture:g->dummy atIndex:0];
-	[g->encoder setFragmentSamplerState:getSampler(SamplerDesc()) atIndex:0];
-	[g->encoder setFragmentTexture:(g->fogTexture != nil ? g->fogTexture : g->dummy) atIndex:1];
-	[g->encoder setFragmentSamplerState:getSampler(fogSampler) atIndex:1];
-	[g->encoder setFragmentTexture:(g->paletteTexture != nil ? g->paletteTexture : g->dummy) atIndex:2];
-	[g->encoder setFragmentSamplerState:getSampler(palSampler) atIndex:2];
+	enc_setFragmentTexture(g->dummy, 0);
+	enc_setFragmentSampler(getSampler(SamplerDesc()), 0);
+	enc_setFragmentTexture((g->fogTexture != nil ? g->fogTexture : g->dummy), 1);
+	enc_setFragmentSampler(getSampler(fogSampler), 1);
+	enc_setFragmentTexture((g->paletteTexture != nil ? g->paletteTexture : g->dummy), 2);
+	enc_setFragmentSampler(getSampler(palSampler), 2);
 	if (g->oitActive)
 	{
 		const uint32_t oitUniforms[2] = { g->oitPixelCount, (uint32_t)g->oitStride };
-		[g->encoder setFragmentBytes:oitUniforms length:sizeof(oitUniforms) atIndex:8];
-		[g->encoder setFragmentBuffer:g->oitPixels offset:0 atIndex:4];
-		[g->encoder setFragmentBuffer:g->oitPointers offset:0 atIndex:5];
-		[g->encoder setFragmentBuffer:g->oitCounter offset:0 atIndex:6];
+		enc_setFragmentBytes(oitUniforms, sizeof(oitUniforms), 8);
+		enc_setFragmentBuffer(g->oitPixels, 0, 4);
+		enc_setFragmentBuffer(g->oitPointers, 0, 5);
+		enc_setFragmentBuffer(g->oitCounter, 0, 6);
 		if (g->oitTrParams != nil)
-			[g->encoder setFragmentBuffer:g->oitTrParams offset:0 atIndex:7];
+			enc_setFragmentBuffer(g->oitTrParams, g->trParamsOffset, 7);
 		if (g->oitAttachmentless)
-			[g->encoder setFragmentTexture:g->oitDepthCopy atIndex:3];
+			enc_setFragmentTexture(g->oitDepthCopy, 3);
 	}
 	const int polyNumber = 0;
-	[g->encoder setVertexBytes:&polyNumber length:sizeof(polyNumber) atIndex:3];
+	enc_setVertexBytes(&polyNumber, sizeof(polyNumber), 3);
 }
 
 void setFrameUniforms(const VertexUniforms& vertex, const FragmentUniforms& fragment, Handle fogTexture, Handle paletteTexture)
@@ -1096,14 +1561,14 @@ void setScissor(int x, int y, int width, int height)
 	if (height > g->targetHeight - y) height = g->targetHeight - y;
 	if (width < 0) width = 0;
 	if (height < 0) height = 0;
-	[g->encoder setScissorRect:(MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height }];
+	enc_setScissor((MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height });
 }
 
 void setPolyConstants(const PolyConstants& constants)
 {
 	if (!gameFrameActive())
 		return;
-	[g->encoder setFragmentBytes:&constants length:sizeof(constants) atIndex:1];
+	enc_setFragmentBytes(&constants, sizeof(constants), 1);
 }
 
 void setState(const DrawState& state)
@@ -1114,13 +1579,13 @@ void setState(const DrawState& state)
 	g->statePipelineOk = pipeline != nil;
 	if (pipeline == nil)
 		return;
-	[g->encoder setRenderPipelineState:pipeline];
+	enc_setPipeline(pipeline);
 	if (state.oitPass != 2)
 	{
-		[g->encoder setDepthStencilState:getDepthState(state)];
-		[g->encoder setStencilReferenceValue:state.stencilMode == 2 ? 0x80 : state.stencilMode >= 3 ? 0x81 : 0];
+		enc_setDepthStencil(getDepthState(state));
+		enc_setStencilRef(state.stencilMode == 2 ? 0x80 : state.stencilMode >= 3 ? 0x81 : 0);
 	}
-	[g->encoder setCullMode:state.cullMode == 3 ? MTLCullModeBack : state.cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	enc_setCull(state.cullMode == 3 ? MTLCullModeBack : state.cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	g->triangleList = state.triangleList;
 }
 
@@ -1128,22 +1593,18 @@ void bindTexture(Handle texture, const SamplerDesc& sampler)
 {
 	if (!gameFrameActive())
 		return;
-	[g->encoder setFragmentTexture:(texture != nullptr ? (__bridge id<MTLTexture>)texture : g->dummy) atIndex:0];
-	[g->encoder setFragmentSamplerState:getSampler(sampler) atIndex:0];
+	enc_setFragmentTexture((texture != nullptr ? (__bridge id<MTLTexture>)texture : g->dummy), 0);
+	enc_setFragmentSampler(getSampler(sampler), 0);
 }
 
 void drawIndexed(uint32_t firstIndex, uint32_t indexCount)
 {
 	if (!gameFrameActive() || !g->statePipelineOk || g->indexBuffer == nil || g->vertexBuffer == nil)
 		return;
-	if ((size_t)(firstIndex + indexCount) * 4 > g->indexBuffer.length)
+	if ((size_t)(firstIndex + indexCount) * 4 > g->indexLength)
 		return;
 	g->draws++;
-	[g->encoder drawIndexedPrimitives:g->triangleList ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip
-						   indexCount:indexCount
-							indexType:MTLIndexTypeUInt32
-						  indexBuffer:g->indexBuffer
-					indexBufferOffset:(NSUInteger)firstIndex * 4];
+	enc_drawIndexed(g->triangleList ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip, indexCount, g->indexBuffer, g->indexOffset + (NSUInteger)firstIndex * 4);
 }
 
 bool beginScreenPass()
@@ -1160,28 +1621,42 @@ void uploadModVolGeometry(const void *triangles, size_t bytes)
 {
 	if (!gameFrameActive())
 		return;
-	g->modVolBuffer = bytes != 0 ? [MetalContext::Instance()->getDevice() newBufferWithBytes:triangles length:bytes options:MTLResourceStorageModeShared] : nil;
+	g->modVolBuffer = nil;
+	g->modVolOffset = g->modVolLength = 0;
+	if (bytes != 0)
+	{
+		if (g->useM4) {
+			void *dst = ringAlloc(bytes, g->modVolBuffer, g->modVolOffset);
+			if (dst != nullptr) memcpy(dst, triangles, bytes);
+			else g->modVolBuffer = nil;
+		}
+		else
+			g->modVolBuffer = [MetalContext::Instance()->getDevice() newBufferWithBytes:triangles length:bytes options:MTLResourceStorageModeShared];
+	}
 	if (g->modVolBuffer != nil)
-		[g->encoder setVertexBuffer:g->modVolBuffer offset:0 atIndex:2];
+	{
+		g->modVolLength = bytes;
+		enc_setVertexBuffer(g->modVolBuffer, g->modVolOffset, 2);
+	}
 }
 
 void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount)
 {
 	if (!gameFrameActive() || g->modVolBuffer == nil || triangleCount == 0 || !initModVols())
 		return;
-	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolBuffer.length)
+	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolLength)
 		return;
 	const int m = (int)mode;
 	id<MTLRenderPipelineState> pipeline = g->oitLayout ? g->modVolPipelineOit : g->modVolPipeline;
 	if (pipeline == nil)
 		return;
-	[g->encoder setRenderPipelineState:pipeline];
-	[g->encoder setDepthStencilState:g->modVolStates[m]];
-	[g->encoder setStencilReferenceValue:m == 2 || m == 3 ? 1 : 2];
-	[g->encoder setCullMode:cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	enc_setPipeline(pipeline);
+	enc_setDepthStencil(g->modVolStates[m]);
+	enc_setStencilRef(m == 2 || m == 3 ? 1 : 2);
+	enc_setCull(cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	g->statePipelineOk = false;	// the next polygon must set its own pipeline
 	g->draws++;
-	[g->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:firstTriangle * 3 vertexCount:triangleCount * 3];
+	enc_draw(MTLPrimitiveTypeTriangle, firstTriangle * 3, triangleCount * 3);
 }
 
 void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount)
@@ -1189,20 +1664,16 @@ void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount)
 	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || indexCount == 0 || !initModVols()
 			|| g->depthPassPipeline == nil)
 		return;
-	if ((size_t)(firstIndex + indexCount) * 4 > g->indexBuffer.length)
+	if ((size_t)(firstIndex + indexCount) * 4 > g->indexLength)
 		return;
-	[g->encoder setRenderPipelineState:g->depthPassPipeline];
-	[g->encoder setDepthStencilState:g->depthPassState];
-	[g->encoder setCullMode:cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	enc_setPipeline(g->depthPassPipeline);
+	enc_setDepthStencil(g->depthPassState);
+	enc_setCull(cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	const float unused = 0.f;
-	[g->encoder setFragmentBytes:&unused length:sizeof(unused) atIndex:3];
+	enc_setFragmentBytes(&unused, sizeof(unused), 3);
 	g->statePipelineOk = false;
 	g->draws++;
-	[g->encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-						   indexCount:indexCount
-							indexType:MTLIndexTypeUInt32
-						  indexBuffer:g->indexBuffer
-					indexBufferOffset:(NSUInteger)firstIndex * 4];
+	enc_drawIndexed(MTLPrimitiveTypeTriangle, indexCount, g->indexBuffer, g->indexOffset + (NSUInteger)firstIndex * 4);
 }
 
 static void (*lastFrameCallback)() = nullptr;
@@ -1221,20 +1692,16 @@ void drawModVolFinal(float shadowAlpha)
 {
 	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || !initModVols())
 		return;
-	if (g->indexBuffer.length < 4 * 4)
+	if (g->indexLength < 4 * 4)
 		return;
-	[g->encoder setRenderPipelineState:g->modVolFinalPipeline];
-	[g->encoder setDepthStencilState:g->modVolStates[4]];
-	[g->encoder setStencilReferenceValue:0x81];
-	[g->encoder setCullMode:MTLCullModeNone];
-	[g->encoder setFragmentBytes:&shadowAlpha length:sizeof(shadowAlpha) atIndex:3];
+	enc_setPipeline(g->modVolFinalPipeline);
+	enc_setDepthStencil(g->modVolStates[4]);
+	enc_setStencilRef(0x81);
+	enc_setCull(MTLCullModeNone);
+	enc_setFragmentBytes(&shadowAlpha, sizeof(shadowAlpha), 3);
 	g->statePipelineOk = false;
 	g->draws++;
-	[g->encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip
-						   indexCount:4
-							indexType:MTLIndexTypeUInt32
-						  indexBuffer:g->indexBuffer
-					indexBufferOffset:0];
+	enc_drawIndexed(MTLPrimitiveTypeTriangleStrip, 4, g->indexBuffer, g->indexOffset);
 }
 
 bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int viewHeight,
@@ -1290,23 +1757,30 @@ static bool ensureOitResources(int width, int height)
 				width:width height:height mipmapped:NO];
 		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 		td.storageMode = MTLStorageModePrivate;
+		retire(g->oitDepthCopy);
 		g->oitDepthCopy = [device newTextureWithDescriptor:td];
 		if (g->oitDepthCopy == nil)
 			return false;
+		track(g->oitDepthCopy);
 	}
 	if (g->oitPointers == nil || width > g->oitStride || height > g->oitMaxHeight)
 	{
 		const int stride = std::max(width, g->oitStride);
 		const int maxHeight = std::max(height, g->oitMaxHeight);
+		retire(g->oitPointers);
 		g->oitPointers = [device newBufferWithLength:(NSUInteger)stride * maxHeight * 4 options:MTLResourceStorageModePrivate];
 		if (g->oitPointers == nil)
 			return false;
+		track(g->oitPointers);
 		g->oitStride = stride;
 		g->oitMaxHeight = maxHeight;
 		g->oitPointersReset = true;
 	}
 	if (g->oitCounter == nil)
+	{
 		g->oitCounter = [device newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+		track(g->oitCounter);
+	}
 	if (g->oitPixels == nil)
 	{
 		NSUInteger size = (NSUInteger)g->oitPixelBufferBytes;
@@ -1319,6 +1793,7 @@ static bool ensureOitResources(int width, int height)
 		}
 		if (g->oitPixels == nil)
 			return false;
+		track(g->oitPixels);
 		g->oitPixelCount = (uint32_t)std::min(size / 16, (NSUInteger)0xFFFFFFF0u);
 		NOTICE_LOG(RENDERER, "Metal: per-pixel mode, pixel buffer %u MB, %d layers", (unsigned)(size / (1024 * 1024)), g->perPixelLayers);
 	}
@@ -1330,9 +1805,9 @@ static void setupEncoder(int width, int height)
 	g->targetWidth = width;
 	g->targetHeight = height;
 	MTLViewport viewport = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
-	[g->encoder setViewport:viewport];
-	[g->encoder setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
-	[g->encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+	enc_setViewport(viewport);
+	enc_setScissor((MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height });
+	enc_setWinding(MTLWindingCounterClockwise);
 	bindFrameState();
 	g->statePipelineOk = true;
 }
@@ -1340,10 +1815,8 @@ static void setupEncoder(int width, int height)
 // kind: 0 = first geometry pass (clears depth), 1 = later geometry / depth-only pass, 2 = resolve
 static bool startOitLayoutEncoder(int kind, bool clearColor)
 {
-	if (g->encoder != nil) {
-		[g->encoder endEncoding];
-		g->encoder = nil;
-	}
+	if (encActive())
+		enc_end();
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = g->oitColor;
 	rp.colorAttachments[0].loadAction = kind == 0 && clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -1362,8 +1835,7 @@ static bool startOitLayoutEncoder(int kind, bool clearColor)
 	rp.stencilAttachment.loadAction = kind == 2 ? MTLLoadActionLoad : MTLLoadActionClear;
 	rp.stencilAttachment.clearStencil = 0;
 	rp.stencilAttachment.storeAction = MTLStoreActionStore;
-	g->encoder = [g->commandBuffer renderCommandEncoderWithDescriptor:rp];
-	if (g->encoder == nil)
+	if (!startRenderEncoder(rp))
 		return false;
 	g->oitLayout = true;
 	g->oitAttachmentless = false;
@@ -1373,16 +1845,13 @@ static bool startOitLayoutEncoder(int kind, bool clearColor)
 
 static bool startAttachmentlessEncoder()
 {
-	if (g->encoder != nil) {
-		[g->encoder endEncoding];
-		g->encoder = nil;
-	}
+	if (encActive())
+		enc_end();
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.renderTargetWidth = g->oitWidth;
 	rp.renderTargetHeight = g->oitHeight;
 	rp.defaultRasterSampleCount = 1;
-	g->encoder = [g->commandBuffer renderCommandEncoderWithDescriptor:rp];
-	if (g->encoder == nil)
+	if (!startRenderEncoder(rp))
 		return false;
 	g->oitLayout = false;
 	g->oitAttachmentless = true;
@@ -1406,9 +1875,11 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 					width:width height:height mipmapped:NO];
 			dd.usage = MTLTextureUsageRenderTarget;
 			dd.storageMode = MTLStorageModePrivate;
+			retire(g->rttDepth);
 			g->rttDepth = [device newTextureWithDescriptor:dd];
 			if (g->rttDepth == nil)
 				return false;
+			track(g->rttDepth);
 		}
 		g->oitDepth = g->rttDepth;
 		g->currentIsRtt = true;
@@ -1434,15 +1905,12 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 	g->oitWidth = width;
 	g->oitHeight = height;
 	g->frameStart = std::chrono::steady_clock::now();
-	flushMipmaps();
-	g->commandBuffer = [ctx->getQueue() commandBuffer];
-	if (g->commandBuffer == nil)
+	if (!beginCommandBuffer())
 		return false;
+	flushMipmaps();
 	if (g->oitPointersReset)
 	{
-		id<MTLBlitCommandEncoder> blit = [g->commandBuffer blitCommandEncoder];
-		[blit fillBuffer:g->oitPointers range:NSMakeRange(0, g->oitPointers.length) value:0xFF];
-		[blit endEncoding];
+		encodeFillBuffer(g->oitPointers, NSMakeRange(0, g->oitPointers.length), 0xFF);
 		g->oitPointersReset = false;
 	}
 	g->oitActive = true;
@@ -1455,7 +1923,7 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 }
 
 bool oitFrameActive() {
-	return g != nullptr && g->oitActive && g->encoder != nil;
+	return g != nullptr && g->oitActive && encActive();
 }
 
 void oitBeginGeometryPass()
@@ -1469,13 +1937,9 @@ void oitBeginAppendPass()
 {
 	if (g == nullptr || !g->oitActive)
 		return;
-	if (g->encoder != nil) {
-		[g->encoder endEncoding];
-		g->encoder = nil;
-	}
-	id<MTLBlitCommandEncoder> blit = [g->commandBuffer blitCommandEncoder];
-	[blit fillBuffer:g->oitCounter range:NSMakeRange(0, 4) value:0];
-	[blit endEncoding];
+	if (encActive())
+		enc_end();
+	encodeFillBuffer(g->oitCounter, NSMakeRange(0, 4), 0);
 	startAttachmentlessEncoder();
 }
 
@@ -1495,15 +1959,23 @@ void oitUploadPolyParams(const uint32_t *data, size_t words)
 		data = empty;
 		words = 2;
 	}
-	g->oitTrParams = [MetalContext::Instance()->getDevice() newBufferWithBytes:data length:words * 4 options:MTLResourceStorageModeShared];
-	if (g->encoder != nil && g->oitTrParams != nil)
-		[g->encoder setFragmentBuffer:g->oitTrParams offset:0 atIndex:7];
+	g->trParamsOffset = 0;
+	if (g->useM4) {
+		id<MTLBuffer> buffer = nil;
+		void *dst = ringAlloc(words * 4, buffer, g->trParamsOffset);
+		if (dst != nullptr) memcpy(dst, data, words * 4);
+		g->oitTrParams = dst != nullptr ? buffer : nil;
+	}
+	else
+		g->oitTrParams = [MetalContext::Instance()->getDevice() newBufferWithBytes:data length:words * 4 options:MTLResourceStorageModeShared];
+	if (encActive() && g->oitTrParams != nil)
+		enc_setFragmentBuffer(g->oitTrParams, g->trParamsOffset, 7);
 }
 
 void setPolyNumber(int polyNumber)
 {
 	if (gameFrameActive())
-		[g->encoder setVertexBytes:&polyNumber length:sizeof(polyNumber) atIndex:3];
+		enc_setVertexBytes(&polyNumber, sizeof(polyNumber), 3);
 }
 
 static id<MTLRenderPipelineState> getTrModVolPipeline(int mode)
@@ -1536,16 +2008,16 @@ void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_
 {
 	if (!gameFrameActive() || !g->oitAttachmentless || g->modVolBuffer == nil || triangleCount == 0)
 		return;
-	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolBuffer.length)
+	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolLength)
 		return;
 	id<MTLRenderPipelineState> pipeline = getTrModVolPipeline((int)mode);
 	if (pipeline == nil)
 		return;
-	[g->encoder setRenderPipelineState:pipeline];
-	[g->encoder setCullMode:cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	enc_setPipeline(pipeline);
+	enc_setCull(cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	g->statePipelineOk = false;
 	g->draws++;
-	[g->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:firstTriangle * 3 vertexCount:triangleCount * 3];
+	enc_draw(MTLPrimitiveTypeTriangle, firstTriangle * 3, triangleCount * 3);
 }
 
 void oitResolve(bool dithering)
@@ -1579,12 +2051,12 @@ void oitResolve(bool dithering)
 	}
 	if (!startOitLayoutEncoder(2, false))
 		return;
-	[g->encoder setRenderPipelineState:g->resolvePipelines[idx]];
-	[g->encoder setDepthStencilState:g->disabledDepthState];
-	[g->encoder setCullMode:MTLCullModeNone];
+	enc_setPipeline(g->resolvePipelines[idx]);
+	enc_setDepthStencil(g->disabledDepthState);
+	enc_setCull(MTLCullModeNone);
 	g->statePipelineOk = false;
 	g->draws++;
-	[g->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	enc_draw(MTLPrimitiveTypeTriangle, 0, 3);
 }
 
 }	// namespace metal

@@ -86,4 +86,9 @@ private:
 	int statPresents = 0;
 	double statFirstPresent = 0;
 	double statLastPresent = 0;
+	id<MTLSharedEvent> gameEvent = nil;
+	uint64_t gameValue = 0;
+	uint64_t waitedGameValue = 0;
+	id<MTLSharedEvent> presentEvent = nil;
+	uint64_t presentValue = 0;
 };

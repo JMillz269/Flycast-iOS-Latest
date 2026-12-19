@@ -667,7 +667,7 @@ private:
 	{
 		const int width = ctx->framebufferWidth;
 		const int height = ctx->framebufferHeight;
-		if (!metal::oitBeginFrame(rttTarget, width, height, ctx->clearFramebuffer))
+		if (!metal::oitBeginFrame(rttTarget, width, height, ctx->clearFramebuffer, config::PerPixelTileMemory))
 			return false;
 
 		dithering = config::EmulateFramebuffer && ctx->fb_W_CTRL.fb_dither && ctx->fb_W_CTRL.fb_packmode <= 3;

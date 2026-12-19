@@ -276,6 +276,13 @@ void gui_settings_video()
 	{
 		ImGui::Spacing();
 		header(T("Per Pixel Settings"));
+#ifdef USE_METAL
+		if (renderApi == Metal)
+			OptionCheckbox(T("Use Tile Memory"), config::PerPixelTileMemory,
+					T("Keep the transparent layers in the GPU's tile memory: much faster, but at most 8 layers per pixel "
+						"(where more overlap, the farthest ones are dropped). The settings below don't apply then."));
+		DisabledScope tileScope(renderApi == Metal && config::PerPixelTileMemory);
+#endif
 
 		const std::array<int64_t, 4> bufSizes{ 512_MB, 1_GB, 2_GB, 4_GB };
 		const std::array<std::string, 4> bufSizesText{ T("512 MB"), T("1 GB"), T("2 GB"), T("4 GB") };

@@ -837,3 +837,204 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 
 )MSL";
 
+
+// Per-pixel translucency in tile memory (Apple GPU imageblocks), compiled after the main and Naomi 2 sources.
+// Same results as the device memory lists above, but the fragments of each pixel stay in on-chip tile memory
+// for the whole frame (a single render pass): no fragment lists in memory, no resolve pass reading them back.
+// The tile memory holds TILE_OIT_LAYERS fragments per pixel; past that, the farthest one is dropped.
+// Kept apart so that, should they fail to compile, the device memory mode still works.
+static const char kMetalTileOitShaderSource[] = R"MSL(
+#define TILE_OIT_LAYERS 8
+
+struct TileFragment
+{
+	uint color;
+	float depth;
+	uint seq;		// polygon index (as in Pixel::seq_num) and the shadow bits
+};
+
+// The explicit imageblock: one per pixel. Every access is in submission order (raster order group 0).
+struct TileOitBlock
+{
+	TileFragment frags [[raster_order_group(0)]] [TILE_OIT_LAYERS];	// sorted, farthest first
+	uint count [[raster_order_group(0)]];
+};
+
+// View of the block's fragment count only
+struct TileCountView
+{
+	uint count [[raster_order_group(0)]];
+};
+
+// Back to front, as in the device memory resolve: smaller depth first, then by polygon index
+static bool tileBefore(TileFragment a, TileFragment b)
+{
+	return a.depth < b.depth || (a.depth == b.depth && (a.seq & 0x3FFFFFFFu) < (b.seq & 0x3FFFFFFFu));
+}
+
+static void tileInsert(thread TileOitBlock& block, TileFragment f)
+{
+	uint n = min(block.count, (uint)TILE_OIT_LAYERS);
+	if (n == TILE_OIT_LAYERS)
+	{
+		// full: keep the nearest fragments
+		if (!tileBefore(block.frags[0], f))
+			return;		// the new one is the farthest
+		for (uint i = 1; i < n; i++)
+			block.frags[i - 1] = block.frags[i];
+		n--;
+	}
+	int j = int(n) - 1;
+	while (j >= 0 && tileBefore(f, block.frags[j]))
+	{
+		block.frags[j + 1] = block.frags[j];
+		j--;
+	}
+	block.frags[j + 1] = f;
+	block.count = n + 1;
+}
+
+// Start of each render pass: no fragments
+struct TileClearOut
+{
+	TileCountView block [[imageblock_data(TileOitBlock)]];
+};
+
+fragment TileClearOut oitTileClearFragment(QuadOutFS in [[stage_in]])
+{
+	TileClearOut out;
+	out.block.count = 0;
+	return out;
+}
+
+// Translucent polygons: the hardware depth test (greater or equal, no write) rejects the hidden fragments
+struct TileAppendOut
+{
+	TileOitBlock block [[imageblock_data]];
+	float depth [[depth(any)]];
+};
+
+fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS, TileOitBlock block [[imageblock_data]])
+{
+	const float depth = depthFromW(in.uv.z);
+	const float4 color = SHADE_CALL(in);
+	TileFragment f;
+	f.color = packColors(clamp(color, 0.0, 1.0));
+	f.depth = depth;
+	f.seq = in.polyIndex;
+	tileInsert(block, f);
+	TileAppendOut out;
+	out.block = block;
+	out.depth = depth;
+	return out;
+}
+
+// Translucent modifier volumes: update the shadow bits of the pixel's fragments
+struct TileBlockOut
+{
+	TileOitBlock block [[imageblock_data]];
+};
+
+fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOitBlock block [[imageblock_data]],
+		device const uint2 *trParams [[buffer(7)]])
+{
+	const float depth = depthFromW(in.depthW);
+	const uint n = min(block.count, (uint)TILE_OIT_LAYERS);
+	for (uint i = 0; i < n; i++)
+	{
+		const TileFragment f = block.frags[i];
+		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
+		if (!getShadowEnable(pp))
+			continue;
+		uint s = f.seq;
+		if (kMvMode == 0) {			// xor
+			if (depth >= f.depth)
+				s ^= SHADOW_STENCIL;
+		}
+		else if (kMvMode == 1) {	// or
+			if (depth >= f.depth)
+				s |= SHADOW_STENCIL;
+		}
+		else if (kMvMode == 2) {	// inclusion
+			const uint prev = s;
+			s &= ~SHADOW_STENCIL;
+			if ((prev & (SHADOW_STENCIL | SHADOW_ACC)) == SHADOW_STENCIL)
+				s = prev | SHADOW_ACC;
+		}
+		else {						// exclusion
+			const uint prev = s;
+			s &= ~(SHADOW_STENCIL | SHADOW_ACC);
+			if ((prev & (SHADOW_STENCIL | SHADOW_ACC)) == SHADOW_ACC)
+				s = prev | SHADOW_ACC;
+		}
+		block.frags[i].seq = s;
+	}
+	TileBlockOut out;
+	out.block = block;
+	return out;
+}
+
+// Blend the pixel's fragments back to front over the opaque colour, and empty the list
+struct TileResolveOut
+{
+	float4 color [[color(0)]];
+	TileCountView block [[imageblock_data(TileOitBlock)]];
+};
+
+fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0)]],
+		TileOitBlock block [[imageblock_data]],
+		constant FragUniforms& u [[buffer(0)]],
+		device const uint2 *trParams [[buffer(7)]])
+{
+	float4 finalColor = opaque;
+	float4 secondaryBuffer = float4(0.0);
+	const uint n = min(block.count, (uint)TILE_OIT_LAYERS);
+	for (uint i = 0; i < n; i++)
+	{
+		const TileFragment f = block.frags[i];
+		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
+		bool area1 = false;
+		bool shadowed = false;
+		if ((f.seq & SHADOW_ACC) == SHADOW_ACC)
+		{
+			if (isTwoVolumes(pp))
+				area1 = true;
+			else
+				shadowed = true;
+		}
+		float4 srcColor;
+		if (getSrcSelect(pp, area1))
+			srcColor = secondaryBuffer;
+		else
+		{
+			srcColor = unpackColors(f.color);
+			if (shadowed)
+				srcColor.rgb *= u.shadeScale;
+		}
+		const float4 dstColor = getDstSelect(pp, area1) ? secondaryBuffer : finalColor;
+		const float4 srcCoef = blendCoef(getSrcBlendFunc(pp, area1), srcColor, dstColor, true);
+		const float4 dstCoef = blendCoef(getDstBlendFunc(pp, area1), srcColor, dstColor, false);
+		const float4 result = clamp(dstColor * dstCoef + srcColor * srcCoef, 0.0, 1.0);
+		if (getDstSelect(pp, area1))
+			secondaryBuffer = result;
+		else
+			finalColor = result;
+	}
+	if (kDithering)
+	{
+		float ditherTable[16] = {
+			5., 13.,  7., 15.,
+			9.,  1., 11.,  3.,
+			6., 14.,  4., 12.,
+			10., 2.,  8.,  0.
+		};
+		const float r = ditherTable[int(fmod(in.position.y, 4.0)) * 4 + int(fmod(in.position.x, 4.0))];
+		const float4 dv = float4(r, r, r, 1.0) / u.ditherDivisor;
+		finalColor = clamp(floor(finalColor * 255.0 + dv) / 255.0, 0.0, 1.0);
+	}
+	TileResolveOut out;
+	out.color = finalColor;
+	out.block.count = 0;
+	return out;
+}
+)MSL";

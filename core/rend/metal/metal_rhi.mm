@@ -89,6 +89,16 @@ struct State
 	id<MTLRenderPipelineState> depthPassPipeline = nil;
 	id<MTLDepthStencilState> depthPassState = nil;
 	bool modVolInit = false;
+	// per-pixel mode in tile memory (imageblocks): the whole frame is one render pass
+	bool tileShaders = false;		// the tile memory shaders compiled
+	bool tileOitSupported = false;	// ... and the device and pipelines allow it
+	bool tileOit = false;			// the current per-pixel frame uses tile memory
+	bool tileLogged = false;
+	NSUInteger tileImageblockLength = 0;
+	id<MTLRenderPipelineState> tileClearPipeline = nil;
+	id<MTLRenderPipelineState> tileResolvePipelines[2] = {};
+	id<MTLRenderPipelineState> tileTrModVolPipelines[8] = {};	// [mode + 4 * naomi2]
+	id<MTLDepthStencilState> tileClearState = nil;		// clears the stencil
 	std::mutex fixedMutex;				// fixed pipelines, built by the preload thread
 	std::atomic<bool> fixedReady{false};
 	bool fixedOk = false;
@@ -350,6 +360,9 @@ M4_API static MTL4RenderPassDescriptor *m4PassDescriptor(MTLRenderPassDescriptor
 		d.depthAttachment = rp.depthAttachment;
 	if (rp.stencilAttachment.texture != nil)
 		d.stencilAttachment = rp.stencilAttachment;
+	d.imageblockSampleLength = rp.imageblockSampleLength;
+	d.tileWidth = rp.tileWidth;
+	d.tileHeight = rp.tileHeight;
 	if (rp.renderTargetWidth != 0)
 	{
 		d.renderTargetWidth = rp.renderTargetWidth;
@@ -706,6 +719,7 @@ uint64_t pipelineKey(const DrawState& s)
 	k |= (uint64_t)s.shadowed << 25;
 	k |= (uint64_t)s.area1 << 26;
 	k |= (uint64_t)s.naomi2 << 28;
+	k |= (uint64_t)(s.oitPass == 2 && s.tileOit) << 29;
 	return k;
 }
 
@@ -732,6 +746,7 @@ DrawState stateFromKey(uint64_t k)
 	s.shadowed = (k >> 25) & 1;
 	s.area1 = (k >> 26) & 1;
 	s.naomi2 = (k >> 28) & 1;
+	s.tileOit = (k >> 29) & 1;
 	return s;
 }
 
@@ -773,6 +788,8 @@ static MTLVertexDescriptor *vertexDescriptorFor(const DrawState& s) {
 static NSString *fragmentFunctionName(const DrawState& s) {
 	if (s.oitPass == 0 && !s.alphaTest)
 		return @"oitDepthFragment";
+	if (s.oitPass == 2 && s.tileOit)
+		return @"oitTileAppendFragment";
 	return s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
 }
 
@@ -789,10 +806,19 @@ MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError 
 	d.vertexFunction = vs;
 	d.fragmentFunction = fs;
 	d.vertexDescriptor = vertexDescriptorFor(s);
-	if (s.oitPass == 2)
+	if (s.oitPass == 2 && !s.tileOit)
 	{
 		// attachment-less pass: the fragments only go to the per-pixel lists
 		d.rasterSampleCount = 1;
+	}
+	else if (s.oitPass == 2)
+	{
+		// tile memory: the frame's render pass, the fragments go to the imageblock
+		d.depthAttachmentPixelFormat = kDepthStencilFormat;
+		d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.colorAttachments[0].blendingEnabled = NO;
+		d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
 	}
 	else
 	{
@@ -858,7 +884,16 @@ M4_API static id<MTLRenderPipelineState> m4CreatePipeline(const DrawState& s, NS
 	// The per-pixel depth and append pipelines write no colour, and the archiver rejects them: not archived
 	id<MTL4Compiler> plainCompiler = (id<MTL4Compiler>)g->m4.plainCompiler;
 	if (s.oitPass == 2)
+	{
+		if (s.tileOit)
+		{
+			// tile memory: the frame's render pass, the fragments go to the imageblock
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+			d.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
+			d.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+		}
 		return [plainCompiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:m4CompileOptions() error:error];
+	}
 
 	MTL4RenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
 	ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
@@ -962,7 +997,7 @@ static id<MTLRenderPipelineState> createPipeline(const DrawState& s, NSError **e
 static NSString *cachePrefix()
 {
 	// The file names depend on the shader source so that a new build doesn't reuse stale code
-	const std::string source = std::string(kMetalShaderSource) + kMetalN2ShaderSource;
+	const std::string source = std::string(kMetalShaderSource) + kMetalN2ShaderSource + kMetalTileOitShaderSource;
 	const size_t hash = std::hash<std::string>()(source) ^ ((size_t)g->perPixelLayers << 1);
 	return [NSString stringWithFormat:@"flycast-metal-%016zx.", hash];
 }
@@ -1149,7 +1184,7 @@ static void preloadPipelines()
 		{
 			if (state->stopPreload)
 				break;
-			if (stateFromKey(key).naomi2 && !state->n2Supported)
+			if ((stateFromKey(key).naomi2 && !state->n2Supported) || (stateFromKey(key).tileOit && !state->tileShaders))
 				continue;
 			{
 				std::lock_guard<std::mutex> lock(state->pipelineMutex);
@@ -1512,6 +1547,74 @@ static id<MTLRenderPipelineState> makeResolvePipeline(bool dithering)
 	return pipeline;
 }
 
+// Tile memory per-pixel mode: a pipeline for the frame's single render pass (colour + depth/stencil attachments)
+static id<MTLRenderPipelineState> makeTilePipeline(NSString *vsName, NSString *fsName, MTLFunctionConstantValues *cv,
+		MTLVertexDescriptor *vd, bool writeColor)
+{
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:vsName];
+	id<MTLFunction> fs = cv != nil ? [g->library newFunctionWithName:fsName constantValues:cv error:&error]
+			: [g->library newFunctionWithName:fsName];
+	if (vs == nil || fs == nil)
+	{
+		ERROR_LOG(RENDERER, "Metal: tile memory shader %s failed: %s", [fsName UTF8String], error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return nil;
+	}
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = vs;
+	d.fragmentFunction = fs;
+	d.vertexDescriptor = vd;
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.colorAttachments[0].blendingEnabled = NO;
+	d.colorAttachments[0].writeMask = writeColor ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+	d.depthAttachmentPixelFormat = kDepthStencilFormat;
+	d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+	id<MTLRenderPipelineState> pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: tile memory pipeline %s failed: %s", [fsName UTF8String], error != nil ? [[error localizedDescription] UTF8String] : "?");
+	else
+		g->tileImageblockLength = std::max(g->tileImageblockLength, pipeline.imageblockSampleLength);
+	return pipeline;
+}
+
+static void buildTilePipelines()
+{
+	if (!g->tileShaders || ![MetalContext::Instance()->getDevice() supportsFamily:MTLGPUFamilyApple4])
+		return;
+	g->tileClearPipeline = makeTilePipeline(@"fullscreenVertex", @"oitTileClearFragment", nil, nil, false);
+	for (int i = 0; i < 2; i++)
+	{
+		MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+		setBool(cv, i == 1, 10);	// dithering
+		g->tileResolvePipelines[i] = makeTilePipeline(@"fullscreenVertex", @"oitTileResolveFragment", cv, nil, true);
+	}
+	bool ok = g->tileClearPipeline != nil && g->tileResolvePipelines[0] != nil && g->tileResolvePipelines[1] != nil;
+	for (int mode = 0; mode < 4 && ok; mode++)
+		for (int n2 = 0; n2 < (g->n2Supported ? 2 : 1); n2++)
+		{
+			MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+			setInt(cv, mode, 15);
+			g->tileTrModVolPipelines[mode + 4 * n2] = makeTilePipeline(n2 ? @"n2ModVolVertex" : @"modVolVertex",
+					@"oitTileTrModVolFragment", cv, g->modVolDescriptor, false);
+			ok = ok && g->tileTrModVolPipelines[mode + 4 * n2] != nil;
+		}
+	// clears the stencil (modifier volumes of the next render pass)
+	MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+	sd.stencilCompareFunction = MTLCompareFunctionAlways;
+	sd.stencilFailureOperation = MTLStencilOperationZero;
+	sd.depthFailureOperation = MTLStencilOperationZero;
+	sd.depthStencilPassOperation = MTLStencilOperationZero;
+	sd.readMask = 0xFF;
+	sd.writeMask = 0xFF;
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.depthWriteEnabled = NO;
+	dd.frontFaceStencil = sd;
+	dd.backFaceStencil = sd;
+	g->tileClearState = [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dd];
+	g->tileOitSupported = ok && g->tileClearState != nil && g->tileImageblockLength > 0;
+}
+
 // The fixed pipelines (modifier volumes, depth pass, per-pixel resolve and translucent volumes) aren't in the
 // pipeline cache: they're built in the background at startup, so that the first frame using one doesn't stall.
 // A frame that needs them before they're ready waits for the build.
@@ -1557,6 +1660,7 @@ static void buildFixedPipelines()
 	}
 	g->resolvePipelines[0] = makeResolvePipeline(false);
 	g->resolvePipelines[1] = makeResolvePipeline(true);
+	buildTilePipelines();
 	g->fixedOk = g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
 	NOTICE_LOG(RENDERER, "Metal: fixed pipelines ready (%.0f ms)",
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -1649,19 +1753,34 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	MTLCompileOptions *options = [MTLCompileOptions new];
 	const int layers = std::clamp(perPixelLayers, 8, 128);
 	options.preprocessorMacros = @{ @"MAX_PIXELS_PER_FRAGMENT": @(layers) };
-	// The Naomi 2 shaders are appended to the main source. Should they not compile, the rest still works.
+	// The Naomi 2 and tile memory shaders are appended to the main source. Should they not compile, the rest
+	// still works: try without the tile memory shaders, then without the Naomi 2 ones.
 	NSString *mainSource = [NSString stringWithUTF8String:kMetalShaderSource];
-	g->library = [ctx->getDevice() newLibraryWithSource:[mainSource stringByAppendingString:[NSString stringWithUTF8String:kMetalN2ShaderSource]]
+	NSString *n2Source = [NSString stringWithUTF8String:kMetalN2ShaderSource];
+	NSString *tileSource = [NSString stringWithUTF8String:kMetalTileOitShaderSource];
+	g->library = [ctx->getDevice() newLibraryWithSource:[[mainSource stringByAppendingString:n2Source] stringByAppendingString:tileSource]
 												 options:options
 												   error:&error];
 	if (g->library != nil)
-		g->n2Supported = true;
+		g->n2Supported = g->tileShaders = true;
 	else
 	{
-		ERROR_LOG(RENDERER, "Metal: Naomi 2 shader compilation failed, Naomi 2 models won't be drawn: %s",
+		ERROR_LOG(RENDERER, "Metal: tile memory or Naomi 2 shader compilation failed: %s",
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
 		error = nil;
-		g->library = [ctx->getDevice() newLibraryWithSource:mainSource options:options error:&error];
+		g->library = [ctx->getDevice() newLibraryWithSource:[mainSource stringByAppendingString:n2Source] options:options error:&error];
+		if (g->library != nil)
+		{
+			g->n2Supported = true;
+			WARN_LOG(RENDERER, "Metal: per-pixel mode in tile memory unavailable");
+		}
+		else
+		{
+			ERROR_LOG(RENDERER, "Metal: Naomi 2 shader compilation failed, Naomi 2 models won't be drawn: %s",
+					error != nil ? [[error localizedDescription] UTF8String] : "?");
+			error = nil;
+			g->library = [ctx->getDevice() newLibraryWithSource:mainSource options:options error:&error];
+		}
 	}
 	if (g->library == nil) {
 		ERROR_LOG(RENDERER, "Metal: MSL compilation failed: %s", [[error localizedDescription] UTF8String]);
@@ -2102,6 +2221,7 @@ void endGameFrame()
 	g->oitActive = false;
 	g->oitLayout = false;
 	g->oitAttachmentless = false;
+	g->tileOit = false;
 }
 
 bool gameFrameActive() {
@@ -2170,7 +2290,12 @@ static void bindFrameState()
 	enc_setFragmentSampler(getSampler(fogSampler), 1);
 	enc_setFragmentTexture((g->paletteTexture != nil ? g->paletteTexture : g->dummy), 2);
 	enc_setFragmentSampler(getSampler(palSampler), 2);
-	if (g->oitActive)
+	if (g->oitActive && g->tileOit)
+	{
+		if (g->oitTrParams != nil)
+			enc_setFragmentBuffer(g->oitTrParams, g->trParamsOffset, 7);
+	}
+	else if (g->oitActive)
 	{
 		const uint32_t oitUniforms[2] = { g->oitPixelCount, (uint32_t)g->oitStride };
 		enc_setFragmentBytes(oitUniforms, sizeof(oitUniforms), 8);
@@ -2236,12 +2361,24 @@ void setState(const DrawState& state)
 		pipelineState.area1 = state.area1;
 		pipelineState.naomi2 = state.naomi2;
 	}
+	if (state.oitPass == 2)
+		pipelineState.tileOit = g->tileOit;
 	id<MTLRenderPipelineState> pipeline = getPipeline(pipelineState);
 	g->statePipelineOk = pipeline != nil;
 	if (pipeline == nil)
 		return;
 	enc_setPipeline(pipeline);
-	if (state.oitPass != 2)
+	if (state.oitPass == 2 && g->tileOit)
+	{
+		// translucent fragments in tile memory: the depth test against the opaque depth is done by the
+		// hardware (greater or equal, no depth write)
+		DrawState ds;
+		ds.depthFunc = 6;
+		ds.depthWrite = false;
+		ds.stencilMode = 0;
+		enc_setDepthStencil(getDepthState(ds));
+	}
+	else if (state.oitPass != 2)
 	{
 		enc_setDepthStencil(getDepthState(state));
 		enc_setStencilRef(state.stencilMode == 2 ? 0x80 : state.stencilMode >= 3 ? 0x81 : 0);
@@ -2880,7 +3017,48 @@ static bool startAttachmentlessEncoder()
 	return true;
 }
 
-bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
+// Tile memory mode: the frame's single render pass. The colour is the only thing written to memory: the depth
+// and stencil, and the translucent fragments, never leave the tile memory.
+static bool startTileEncoder(bool clearColor)
+{
+	if (encActive())
+		enc_end();
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = g->oitColor;
+	rp.colorAttachments[0].loadAction = clearColor ? MTLLoadActionClear : MTLLoadActionLoad;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.depthAttachment.texture = g->oitDepth;
+	rp.depthAttachment.loadAction = MTLLoadActionClear;
+	rp.depthAttachment.clearDepth = 0.0;
+	rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+	rp.stencilAttachment.texture = g->oitDepth;
+	rp.stencilAttachment.loadAction = MTLLoadActionClear;
+	rp.stencilAttachment.clearStencil = 0;
+	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+	rp.imageblockSampleLength = g->tileImageblockLength;	// the tile size is chosen by Metal to fit it
+	if (!startRenderEncoder(rp))
+		return false;
+	g->oitLayout = true;
+	g->oitAttachmentless = false;
+	setupEncoder(g->oitWidth, g->oitHeight);
+	return true;
+}
+
+// Tile memory mode, start of each render pass: no translucent fragments, no modifier volume in the stencil
+static void tileClear()
+{
+	enc_setScissor((MTLScissorRect){ 0, 0, (NSUInteger)g->oitWidth, (NSUInteger)g->oitHeight });
+	enc_setPipeline(g->tileClearPipeline);
+	enc_setDepthStencil(g->tileClearState);
+	enc_setStencilRef(0);
+	enc_setCull(MTLCullModeNone);
+	g->statePipelineOk = false;
+	g->draws++;
+	enc_draw(MTLPrimitiveTypeTriangle, 0, 3);
+}
+
+bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor, bool tileMemory)
 {
 	MetalContext *ctx = MetalContext::Instance();
 	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
@@ -2918,7 +3096,14 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 		g->oitDepth = g->gameDepth;
 		g->currentIsRtt = false;
 	}
-	if (!ensureOitResources(width, height))
+	g->tileOit = tileMemory && initModVols() && g->tileOitSupported;
+	if (!g->tileLogged || tileMemory != g->tileOit)
+	{
+		if (!g->tileLogged)
+			NOTICE_LOG(RENDERER, "Metal: per-pixel mode in %s", g->tileOit ? "tile memory, 8 layers" : "device memory");
+		g->tileLogged = true;
+	}
+	if (!g->tileOit && !ensureOitResources(width, height))
 	{
 		ERROR_LOG(RENDERER, "Metal: can't allocate the per-pixel buffers");
 		return false;
@@ -2929,6 +3114,25 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor)
 	if (!beginCommandBuffer())
 		return false;
 	flushMipmaps();
+	if (g->tileOit)
+	{
+		g->oitActive = true;
+		if (startTileEncoder(clearColor))
+		{
+			tileClear();
+			return true;
+		}
+		// The device refused the render pass: device memory mode from now on
+		WARN_LOG(RENDERER, "Metal: per-pixel mode in tile memory refused by the device, using device memory");
+		g->tileOit = false;
+		g->tileOitSupported = false;
+		g->oitActive = false;
+		if (!ensureOitResources(width, height))
+		{
+			endGameFrame();
+			return false;
+		}
+	}
 	if (g->oitPointersReset)
 	{
 		encodeFillBuffer(g->oitPointers, NSMakeRange(0, g->oitPointers.length), 0xFF);
@@ -2951,6 +3155,12 @@ void oitBeginGeometryPass()
 {
 	if (g == nullptr || !g->oitActive)
 		return;
+	if (g->tileOit)
+	{
+		// same render pass: just a new start for the fragments and the stencil
+		tileClear();
+		return;
+	}
 	startOitLayoutEncoder(1, false);
 }
 
@@ -2958,6 +3168,8 @@ void oitBeginAppendPass()
 {
 	if (g == nullptr || !g->oitActive)
 		return;
+	if (g->tileOit)
+		return;		// the fragments go to the tile memory of the current pass
 	if (encActive())
 		enc_end();
 	encodeFillBuffer(g->oitCounter, NSMakeRange(0, 4), 0);
@@ -2967,7 +3179,8 @@ void oitBeginAppendPass()
 void oitAppendBarrier()
 {
 	// A new encoder: Metal orders the buffer writes of consecutive encoders
-	if (g != nullptr && g->oitActive && g->oitAttachmentless)
+	// (tile memory: the raster order groups already order the accesses of consecutive draws)
+	if (g != nullptr && g->oitActive && g->oitAttachmentless && !g->tileOit)
 		startAttachmentlessEncoder();
 }
 
@@ -3008,14 +3221,17 @@ static id<MTLRenderPipelineState> getTrModVolPipeline(int mode, bool naomi2)
 
 void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2)
 {
-	if (!gameFrameActive() || !g->oitAttachmentless || g->modVolBuffer == nil || triangleCount == 0)
+	if (!gameFrameActive() || !(g->oitAttachmentless || g->tileOit) || g->modVolBuffer == nil || triangleCount == 0)
 		return;
 	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolLength)
 		return;
-	id<MTLRenderPipelineState> pipeline = getTrModVolPipeline((int)mode, naomi2);
+	id<MTLRenderPipelineState> pipeline = g->tileOit ? g->tileTrModVolPipelines[(int)mode + (naomi2 ? 4 : 0)]
+			: getTrModVolPipeline((int)mode, naomi2);
 	if (pipeline == nil)
 		return;
 	enc_setPipeline(pipeline);
+	if (g->tileOit)
+		enc_setDepthStencil(g->disabledDepthState);	// the shader compares with each fragment's depth
 	enc_setCull(cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	g->statePipelineOk = false;
 	g->draws++;
@@ -3027,6 +3243,20 @@ void oitResolve(bool dithering)
 	if (g == nullptr || !g->oitActive)
 		return;
 	const int idx = dithering ? 1 : 0;
+	if (g->tileOit)
+	{
+		// same render pass: blends the tile memory fragments into the colour, and empties the lists
+		if (g->tileResolvePipelines[idx] == nil)
+			return;
+		enc_setScissor((MTLScissorRect){ 0, 0, (NSUInteger)g->oitWidth, (NSUInteger)g->oitHeight });
+		enc_setPipeline(g->tileResolvePipelines[idx]);
+		enc_setDepthStencil(g->disabledDepthState);
+		enc_setCull(MTLCullModeNone);
+		g->statePipelineOk = false;
+		g->draws++;
+		enc_draw(MTLPrimitiveTypeTriangle, 0, 3);
+		return;
+	}
 	initModVols();
 	if (g->resolvePipelines[idx] == nil)
 		return;

@@ -85,6 +85,8 @@ struct DrawState
 	bool area1 = false;		// two-volume polygon: use the second set of vertex colours and uv
 	// Naomi 2: model-space vertices, transformed and lit by the vertex shader (set setN2Polygon first)
 	bool naomi2 = false;
+	// per-pixel append pass in tile memory (set by the RHI)
+	bool tileOit = false;
 };
 
 // Naomi 2 polygon or modifier volume: Elan transform and lighting parameters. Layout matches the MSL struct.
@@ -174,7 +176,8 @@ void drawModVolFinal(float shadowAlpha);
 // opaque modifier volumes, colour pass) -> append pass (translucent fragments into per-pixel lists,
 // translucent modifier volumes) -> resolve (sort and blend) -> [depth-only translucent pass if not the last].
 // Starts the frame and the first geometry pass. rttTarget: render to this texture, else to the game target.
-bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor);
+// tileMemory: keep the translucent fragments in tile memory (one render pass for the frame), if the device allows it
+bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor, bool tileMemory);
 // Geometry pass of the following render passes, and the translucent depth-only pass (everything is loaded)
 void oitBeginGeometryPass();
 // Resets the pixel counter and starts the translucent append pass

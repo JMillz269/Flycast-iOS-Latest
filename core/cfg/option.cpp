@@ -113,6 +113,9 @@ Option<bool> ThreadedRendering("rend.ThreadedRendering", true);
 Option<bool> VblankPacing("");
 Option<bool> DupeFrames("rend.DupeFrames", false);
 Option<int> PerPixelLayers("rend.PerPixelLayers", 32);
+#ifdef USE_METAL
+Option<bool> PerPixelTileMemory("rend.PerPixelTileMemory", true);
+#endif
 #ifdef TARGET_UWP
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
 #else

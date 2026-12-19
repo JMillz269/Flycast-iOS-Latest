@@ -413,7 +413,9 @@ public:
 #else
 	RendererOption() : Option<RenderType>("pvr.rend",
 #endif
-#if defined(USE_DX11)
+#if defined(USE_METAL)
+			RenderType::Metal
+#elif defined(USE_DX11)
 			RenderType::DirectX11
 #elif defined(USE_DX9)
 			RenderType::DirectX9
@@ -425,6 +427,18 @@ public:
 		) {}
 
 	RenderType& operator=(const RenderType& v) { set(v); return value; }
+
+#if defined(USE_METAL) && !defined(USE_VULKAN)
+	// Vulkan isn't built (on iOS it ran on MoltenVK, replaced by the native Metal renderer):
+	// saved Vulkan settings, global or per game, switch to the matching Metal renderer
+	void load() override {
+		Option<RenderType>::load();
+		if (value == RenderType::Vulkan)
+			set(RenderType::Metal);
+		else if (value == RenderType::Vulkan_OIT)
+			set(RenderType::Metal_OIT);
+	}
+#endif
 
 	void reset() override {
 		// don't reset the value to avoid quick switching when starting a game

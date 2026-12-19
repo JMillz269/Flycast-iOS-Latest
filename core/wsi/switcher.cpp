@@ -36,6 +36,11 @@ void createMetalContext(void *window, void *display);
 
 void initRenderApi(void *window, void *display)
 {
+#if defined(USE_METAL) && !defined(USE_VULKAN)
+	// No Vulkan in this build: the Metal renderer takes its place
+	if (isVulkan(config::RendererType))
+		config::RendererType = config::RendererType == RenderType::Vulkan_OIT ? RenderType::Metal_OIT : RenderType::Metal;
+#endif
 #ifdef USE_METAL
 	if (isMetal(config::RendererType))
 	{

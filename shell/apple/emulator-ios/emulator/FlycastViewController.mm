@@ -49,7 +49,7 @@
 
 #import "AltKit-Swift.h"
 
-// Renderers that present on the CAMetalLayer view (Vulkan through MoltenVK, or the native Metal renderer)
+// Renderers that present on the CAMetalLayer view (the native Metal renderer; Vulkan when built, e.g. on MoltenVK)
 static inline bool usesMetalView(RenderType type) {
 	return isVulkan(type) || isMetal(type);
 }
@@ -58,7 +58,7 @@ static inline int renderApiOf(RenderType type) {
 	return isMetal(type) ? 2 : isVulkan(type) ? 1 : 0;
 }
 
-// View backed by a CAMetalLayer, used as the presentation surface when the Vulkan (MoltenVK) or Metal renderer is selected
+// View backed by a CAMetalLayer, used as the presentation surface when the Metal (or Vulkan) renderer is selected
 @interface FCMetalView : UIView
 @end
 

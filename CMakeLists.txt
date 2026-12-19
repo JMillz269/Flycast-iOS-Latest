@@ -109,14 +109,9 @@ option(USE_DISCORD "Use Discord Presence API" OFF)
 option(USE_LIBCDIO "Use libcdio for CDROM access" OFF)
 
 if(IOS AND NOT LIBRETRO)
+	# iOS uses the native Metal renderer. The Vulkan renderer (which needed MoltenVK) isn't built.
 	set(USE_METAL ON CACHE BOOL "Build the native Metal renderer" FORCE)
-	set(MOLTENVK_IOS_LIB "" CACHE FILEPATH "Path to the iOS (device) static libMoltenVK.a")
-	if(MOLTENVK_IOS_LIB AND EXISTS "${MOLTENVK_IOS_LIB}")
-		message(STATUS "iOS: using MoltenVK at ${MOLTENVK_IOS_LIB}, Vulkan renderer enabled")
-	else()
-		message(STATUS "iOS: MOLTENVK_IOS_LIB not set, Vulkan renderer disabled")
-		set(USE_VULKAN OFF CACHE BOOL "Force vulkan off" FORCE)
-	endif()
+	set(USE_VULKAN OFF CACHE BOOL "Force vulkan off" FORCE)
 endif()
 
 if(WEBOS)
@@ -1419,17 +1414,12 @@ if(NOT LIBRETRO)
 				${AUDIOTOOLBOX}
 				${AVFOUNDATION})
 
-				if(USE_VULKAN)
+			if(USE_METAL)
 				find_library(METAL_FRAMEWORK Metal)
 				find_library(QUARTZCORE_FRAMEWORK QuartzCore)
-				find_library(IOSURFACE_FRAMEWORK IOSurface)
-				find_library(COREGRAPHICS_FRAMEWORK CoreGraphics)
 				target_link_libraries(${PROJECT_NAME} PRIVATE
-					"${MOLTENVK_IOS_LIB}"
 					${METAL_FRAMEWORK}
-					${QUARTZCORE_FRAMEWORK}
-					${IOSURFACE_FRAMEWORK}
-					${COREGRAPHICS_FRAMEWORK})
+					${QUARTZCORE_FRAMEWORK})
 			endif()
 
 			add_custom_target(Flycast.IPA ALL

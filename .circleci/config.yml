@@ -14,9 +14,6 @@ parameters:
   resource-class:
     type: string
     default: "m4pro.medium"
-  moltenvk-tag:
-    type: string
-    default: "v1.4.2"
 
 jobs:
   build-ios:
@@ -86,22 +83,6 @@ jobs:
           paths:
             - shell/apple/emulator-ios/OpenMP/OpenMP.xcframework
 
-      # MoltenVK is only needed while the Vulkan renderer is still built for iOS.
-      # If it can't be fetched, the build continues with the native Metal renderer only.
-      - run:
-          name: Fetch MoltenVK (iOS static library, optional)
-          command: |
-            mkdir -p mvk && cd mvk
-            LIB=""
-            for asset in MoltenVK-ios.tar MoltenVK-all.tar; do
-              if curl -fL --retry 3 -o "$asset" "https://github.com/KhronosGroup/MoltenVK/releases/download/<< pipeline.parameters.moltenvk-tag >>/${asset}"; then
-                tar xf "$asset" && break
-              fi
-            done
-            LIB=$(find "$PWD" -path "*ios-arm64/*" -name "libMoltenVK.a" | head -n 1)
-            echo "MoltenVK lib: ${LIB:-<none>}"
-            echo "export MOLTENVK_IOS_LIB=\"$LIB\"" >> "$BASH_ENV"
-
       # Fresh build dir on purpose: the repo's committed build/ folder is a
       # generated Xcode project with absolute /Users/... paths.
       - run:
@@ -111,8 +92,7 @@ jobs:
               -G Xcode \
               -DCMAKE_SYSTEM_NAME=iOS \
               -DCMAKE_XCODE_ATTRIBUTE_GCC_OPTIMIZATION_LEVEL=3 \
-              -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
-              ${MOLTENVK_IOS_LIB:+-DMOLTENVK_IOS_LIB=$MOLTENVK_IOS_LIB}
+              -DCMAKE_BUILD_TYPE=$BUILD_TYPE
 
       - run:
           name: Build Release (also produces Flycast.ipa)

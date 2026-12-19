@@ -90,6 +90,9 @@ struct State
 	id<MTLRenderPipelineState> depthPassPipeline = nil;
 	id<MTLDepthStencilState> depthPassState = nil;
 	bool modVolInit = false;
+	std::mutex fixedMutex;				// fixed pipelines, built by the preload thread
+	std::atomic<bool> fixedReady{false};
+	bool fixedOk = false;
 	// Metal 4 (iOS 26+, Apple A14 and newer): game rendering through MTL4 command buffers and argument tables
 	bool useM4 = false;
 	bool m4Present = false;	// the drawable is also rendered and presented on the Metal 4 queue
@@ -169,9 +172,16 @@ struct State
 	int textureUploads = 0;
 	int mipmapTextures = 0;
 	int newPipelines = 0;
+	// frame pacing: hitches (a frame that took more than 2.5 display refreshes) and the device's thermal state
+	std::chrono::steady_clock::time_point lastFrameEnd;
+	double maxFrameGapMs = 0;
+	int hitches = 0;
+	int thermalState = 0;	// NSProcessInfoThermalState
 };
 
 constexpr int kStatFrames = 120;
+
+bool initModVols();
 
 State *g = nullptr;
 
@@ -1137,13 +1147,16 @@ static void openPipelineCache()
 // Re-creates the known pipelines on a background queue
 static void preloadPipelines()
 {
-	if (g->savedKeys.empty())
-		return;
 	std::vector<uint64_t> keys(g->savedKeys.begin(), g->savedKeys.end());
 	State *state = g;
 	const int archives = g->useM4 ? (int)g->m4.archiveURLs.size() : (g->archive != nil ? 1 : 0);
 	state->preloadGroup = dispatch_group_create();
 	dispatch_group_async(state->preloadGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			initModVols();
+		}
+		if (keys.empty())
+			return;
 		const auto start = std::chrono::steady_clock::now();
 		int created = 0;
 		for (uint64_t key : keys)
@@ -1472,10 +1485,61 @@ id<MTLDepthStencilState> makeModVolState(int mode)
 	return [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dd];
 }
 
-bool initModVols()
+// Per-pixel mode: translucent modifier volume pipeline (mode: ModVolMode)
+static id<MTLRenderPipelineState> makeTrModVolPipeline(int mode, bool naomi2)
 {
-	if (g->modVolInit)
-		return g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
+	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+	setInt(cv, mode, 15);
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:naomi2 ? @"n2ModVolVertex" : @"modVolVertex"];
+	id<MTLFunction> fs = [g->library newFunctionWithName:@"oitTrModVolFragment" constantValues:cv error:&error];
+	if (vs == nil || fs == nil) {
+		ERROR_LOG(RENDERER, "Metal: translucent modifier volume shader failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return nil;
+	}
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = vs;
+	d.fragmentFunction = fs;
+	d.vertexDescriptor = g->modVolDescriptor;
+	d.rasterSampleCount = 1;
+	id<MTLRenderPipelineState> pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: translucent modifier volume pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+	return pipeline;
+}
+
+// Per-pixel mode: resolve pipeline (sorts and blends the fragment lists)
+static id<MTLRenderPipelineState> makeResolvePipeline(bool dithering)
+{
+	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+	setBool(cv, dithering, 10);
+	NSError *error = nil;
+	id<MTLFunction> vs = [g->library newFunctionWithName:@"fullscreenVertex"];
+	id<MTLFunction> fs = [g->library newFunctionWithName:@"oitResolveFragment" constantValues:cv error:&error];
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (vs != nil && fs != nil)
+	{
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = vs;
+		d.fragmentFunction = fs;
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+		d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+		d.depthAttachmentPixelFormat = kDepthStencilFormat;
+		d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	}
+	if (pipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: per-pixel resolve pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+	return pipeline;
+}
+
+// The fixed pipelines (modifier volumes, depth pass, per-pixel resolve and translucent volumes) aren't in the
+// pipeline cache: they're built in the background at startup, so that the first frame using one doesn't stall.
+// A frame that needs them before they're ready waits for the build.
+static void buildFixedPipelines()
+{
+	const auto start = std::chrono::steady_clock::now();
 	g->modVolInit = true;
 	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
 	vd.attributes[0].format = MTLVertexFormatFloat3;
@@ -1507,9 +1571,30 @@ bool initModVols()
 	g->depthPassState = [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dp];
 	for (int i = 0; i < 5; i++)
 		g->modVolStates[i] = makeModVolState(i);
-	if (g->modVolPipeline != nil && g->modVolFinalPipeline != nil)
-		NOTICE_LOG(RENDERER, "Metal: modifier volume pipelines ready");
-	return g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
+	for (int mode = 0; mode < 4; mode++)
+	{
+		g->trModVolPipelines[mode] = makeTrModVolPipeline(mode, false);
+		if (g->n2Supported)
+			g->trModVolPipelines[mode + 4] = makeTrModVolPipeline(mode, true);
+	}
+	g->resolvePipelines[0] = makeResolvePipeline(false);
+	g->resolvePipelines[1] = makeResolvePipeline(true);
+	g->fixedOk = g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
+	NOTICE_LOG(RENDERER, "Metal: fixed pipelines ready (%.0f ms)",
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+}
+
+bool initModVols()
+{
+	if (g->fixedReady.load(std::memory_order_acquire))
+		return g->fixedOk;
+	std::lock_guard<std::mutex> lock(g->fixedMutex);
+	if (!g->fixedReady.load(std::memory_order_relaxed))
+	{
+		buildFixedPipelines();
+		g->fixedReady.store(true, std::memory_order_release);
+	}
+	return g->fixedOk;
 }
 
 // ---- Texture heaps ----
@@ -1967,6 +2052,21 @@ void endGameFrame()
 			g->commandBuffer = nil;
 		}
 		g->encodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g->frameStart).count();
+		if (!g->currentIsRtt)
+		{
+			const auto end = std::chrono::steady_clock::now();
+			if (g->lastFrameEnd.time_since_epoch().count() != 0)
+			{
+				const double gap = std::chrono::duration<double, std::milli>(end - g->lastFrameEnd).count();
+				if (gap < 2000.0)	// longer: the game was paused or the menu open
+				{
+					g->maxFrameGapMs = std::max(g->maxFrameGapMs, gap);
+					if (gap > 42.0)
+						g->hitches++;
+				}
+			}
+			g->lastFrameEnd = end;
+		}
 		if (g->currentIsRtt)
 			g->rttPasses++;
 		else if (++g->frames >= kStatFrames)
@@ -1978,11 +2078,32 @@ void endGameFrame()
 			int presents = 0;
 			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			INFO_LOG(RENDERER, "Metal perf (%s): %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d",
+			// The thermal state, logged when it changes: a hot device slows down its GPU and CPU
+			const int thermal = (int)[NSProcessInfo processInfo].thermalState;
+			static const char *const thermalNames[] = { "nominal", "fair", "serious", "critical" };
+			if (thermal != g->thermalState)
+			{
+				NOTICE_LOG(RENDERER, "Metal: device thermal state %s (was %s)", thermalNames[std::clamp(thermal, 0, 3)],
+						thermalNames[std::clamp(g->thermalState, 0, 3)]);
+				g->thermalState = thermal;
+			}
+			// Windows with hitches are logged at the default log level, the others with Info
+			const bool slow = g->hitches > 0;
+			char line[768];
+			snprintf(line, sizeof(line), "%s(%s): %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %d hitches (longest frame %.0f ms) | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d, thermal %s",
+					slow ? "Metal slow frames " : "Metal perf ",
 					g->useM4 ? "Metal 4" : "classic", g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
 					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
 					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
-					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight);
+					g->hitches, g->maxFrameGapMs,
+					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight,
+					thermalNames[std::clamp(thermal, 0, 3)]);
+			if (slow)
+				NOTICE_LOG(RENDERER, "%s", line);
+			else
+				INFO_LOG(RENDERER, "%s", line);
+			g->hitches = 0;
+			g->maxFrameGapMs = 0;
 			g->compileMs = 0;
 			savePipelineCache();
 			trimHeaps();
@@ -2898,29 +3019,9 @@ void setPolyNumber(int polyNumber)
 
 static id<MTLRenderPipelineState> getTrModVolPipeline(int mode, bool naomi2)
 {
-	const int idx = mode + (naomi2 ? 4 : 0);
-	if (g->trModVolPipelines[idx] != nil)
-		return g->trModVolPipelines[idx];
-	if (!initModVols() || (naomi2 && !g->n2Supported))
+	if (!initModVols())
 		return nil;
-	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-	setInt(cv, mode, 15);
-	NSError *error = nil;
-	id<MTLFunction> vs = [g->library newFunctionWithName:naomi2 ? @"n2ModVolVertex" : @"modVolVertex"];
-	id<MTLFunction> fs = [g->library newFunctionWithName:@"oitTrModVolFragment" constantValues:cv error:&error];
-	if (vs == nil || fs == nil) {
-		ERROR_LOG(RENDERER, "Metal: translucent modifier volume shader failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
-		return nil;
-	}
-	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-	d.vertexFunction = vs;
-	d.fragmentFunction = fs;
-	d.vertexDescriptor = g->modVolDescriptor;
-	d.rasterSampleCount = 1;
-	g->trModVolPipelines[idx] = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
-	if (g->trModVolPipelines[idx] == nil)
-		ERROR_LOG(RENDERER, "Metal: translucent modifier volume pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
-	return g->trModVolPipelines[idx];
+	return g->trModVolPipelines[mode + (naomi2 ? 4 : 0)];
 }
 
 void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2)
@@ -2944,30 +3045,9 @@ void oitResolve(bool dithering)
 	if (g == nullptr || !g->oitActive)
 		return;
 	const int idx = dithering ? 1 : 0;
+	initModVols();
 	if (g->resolvePipelines[idx] == nil)
-	{
-		MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-		setBool(cv, dithering, 10);
-		NSError *error = nil;
-		id<MTLFunction> vs = [g->library newFunctionWithName:@"fullscreenVertex"];
-		id<MTLFunction> fs = [g->library newFunctionWithName:@"oitResolveFragment" constantValues:cv error:&error];
-		if (vs != nil && fs != nil)
-		{
-			MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-			d.vertexFunction = vs;
-			d.fragmentFunction = fs;
-			d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-			d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-			d.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
-			d.depthAttachmentPixelFormat = kDepthStencilFormat;
-			d.stencilAttachmentPixelFormat = kDepthStencilFormat;
-			g->resolvePipelines[idx] = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
-		}
-		if (g->resolvePipelines[idx] == nil) {
-			ERROR_LOG(RENDERER, "Metal: per-pixel resolve pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
-			return;
-		}
-	}
+		return;
 	if (!startOitLayoutEncoder(2, false))
 		return;
 	enc_setPipeline(g->resolvePipelines[idx]);

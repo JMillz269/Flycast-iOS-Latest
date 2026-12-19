@@ -192,6 +192,15 @@ public:
 // Drawer
 // ---------------------------------------------------------------------------------------------
 
+// Per-pixel mode variants of a polygon draw
+struct PolyVariant
+{
+	int oitPass = -1;		// -1 = normal renderer, 0 = depth/stencil, 1 = colour, 2 = translucent append
+	bool area1 = false;		// two-volume polygon, inside a modifier volume: second parameters
+	bool shadowed = false;	// inside a modifier volume: darken
+	int stencilTest = 0;	// 3 = only pixels inside a volume, 4 = only outside
+};
+
 class MetalDrawer
 {
 public:
@@ -200,6 +209,8 @@ public:
 	bool draw(rend_context *ctx, metal::Handle fogTexture, metal::Handle paletteTexture, metal::Handle rttTarget = nullptr)
 	{
 		rendContext = ctx;
+		if (config::RendererType == RenderType::Metal_OIT)
+			return drawOit(ctx, fogTexture, paletteTexture, rttTarget);
 		const int width = ctx->framebufferWidth;
 		const int height = ctx->framebufferHeight;
 		const bool started = rttTarget != nullptr
@@ -364,8 +375,13 @@ private:
 		}
 	}
 
-	void drawPoly(u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
+
+	void drawPoly(u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count, PolyVariant v = {})
 	{
+		const TSP tsp0 = v.area1 ? poly.tsp1 : poly.tsp;
+		const TCW tcw0 = v.area1 ? poly.tcw1 : poly.tcw;
+		BaseTextureCacheData *texture = v.area1 ? poly.texture1 : poly.texture;
+
 		// Tile clipping
 		Rect clipRect;
 		const TileClipping tileClip = matrices.getTileClip(poly.tileclip, clipRect);
@@ -375,14 +391,14 @@ private:
 			metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
 
 		float trilinearAlpha = 1.f;
-		if (poly.tsp.FilterMode > 1 && poly.pcw.Texture && listType != ListType_Punch_Through && poly.tcw.MipMapped == 1)
+		if (tsp0.FilterMode > 1 && poly.pcw.Texture && listType != ListType_Punch_Through && tcw0.MipMapped == 1)
 		{
-			trilinearAlpha = 0.25f * (poly.tsp.MipMapD & 0x3);
-			if (poly.tsp.FilterMode == 2)
+			trilinearAlpha = 0.25f * (tsp0.MipMapD & 0x3);
+			if (tsp0.FilterMode == 2)
 				// Trilinear pass A
 				trilinearAlpha = 1.f - trilinearAlpha;
 		}
-		int gpuPalette = poly.texture == nullptr || !poly.texture->gpuPalette ? 0 : poly.tsp.FilterMode + 1;
+		int gpuPalette = texture == nullptr || !texture->gpuPalette ? 0 : tsp0.FilterMode + 1;
 		float paletteIndex = 0.f;
 		if (gpuPalette != 0)
 		{
@@ -390,10 +406,10 @@ private:
 				gpuPalette = 1; // force nearest
 			else if (config::TextureFiltering == 2)
 				gpuPalette = 2; // force linear
-			if (poly.tcw.PixelFmt == PixelPal4)
-				paletteIndex = float(poly.tcw.PalSelect << 4) / 1023.f;
+			if (tcw0.PixelFmt == PixelPal4)
+				paletteIndex = float(tcw0.PalSelect << 4) / 1023.f;
 			else
-				paletteIndex = float((poly.tcw.PalSelect >> 4) << 8) / 1023.f;
+				paletteIndex = float((tcw0.PalSelect >> 4) << 8) / 1023.f;
 		}
 
 		metal::PolyConstants pc{};
@@ -412,42 +428,84 @@ private:
 		st.gouraud = poly.pcw.Gouraud == 1;
 		st.alphaTest = listType == ListType_Punch_Through;
 		st.insideClip = (poly.tileclip >> 28) == 3;
-		st.useAlpha = poly.tsp.UseAlpha;
+		st.useAlpha = tsp0.UseAlpha;
 		st.texture = poly.pcw.Texture;
-		st.ignoreTexAlpha = poly.tsp.IgnoreTexA || poly.tcw.PixelFmt == Pixel565;
+		st.ignoreTexAlpha = tsp0.IgnoreTexA || tcw0.PixelFmt == Pixel565;
 		st.offset = poly.pcw.Offset;
-		st.bumpmap = poly.tcw.PixelFmt == PixelBumpMap;
-		st.clamping = poly.tsp.ColorClamp;
-		st.trilinear = poly.pcw.Texture && poly.tsp.FilterMode > 1 && listType != ListType_Punch_Through && poly.tcw.MipMapped == 1;
-		st.dithering = dithering;
-		st.shaderInstr = poly.tsp.ShadInstr;
-		st.fog = config::Fog ? poly.tsp.FogCtrl : 2;
+		st.bumpmap = tcw0.PixelFmt == PixelBumpMap;
+		st.clamping = tsp0.ColorClamp;
+		st.trilinear = poly.pcw.Texture && tsp0.FilterMode > 1 && listType != ListType_Punch_Through && tcw0.MipMapped == 1;
+		st.dithering = v.oitPass < 0 && dithering;	// per-pixel mode: dithering is done by the resolve pass
+		st.shaderInstr = tsp0.ShadInstr;
+		st.fog = config::Fog ? tsp0.FogCtrl : 2;
 		st.palette = gpuPalette;
-		st.srcBlend = poly.tsp.SrcInstr;
-		st.dstBlend = poly.tsp.DstInstr;
+		st.srcBlend = tsp0.SrcInstr;
+		st.dstBlend = tsp0.DstInstr;
 		st.cullMode = poly.isp.CullMode;
-		if (listType == ListType_Punch_Through || sortTriangles)
-			st.depthFunc = 6; // greater or equal
+		st.oitPass = v.oitPass;
+		st.area1 = v.area1;
+		st.shadowed = v.shadowed;
+		if (v.oitPass < 0)
+		{
+			if (listType == ListType_Punch_Through || sortTriangles)
+				st.depthFunc = 6; // greater or equal
+			else
+				st.depthFunc = poly.isp.DepthMode;
+			if (sortTriangles)
+				st.depthWrite = false;
+			else if (listType == ListType_Punch_Through)
+				// Z Write Disable seems to be ignored for punch-through.
+				st.depthWrite = true;
+			else
+				st.depthWrite = !poly.isp.ZWriteDis;
+			if (listType == ListType_Opaque || listType == ListType_Punch_Through)
+				st.stencilMode = poly.pcw.Shadow != 0 ? 2 : 1;
+			else
+				st.stencilMode = 0;
+			st.triangleList = sortTriangles && !config::PerStripSorting;
+		}
 		else
-			st.depthFunc = poly.isp.DepthMode;
-		if (sortTriangles)
-			st.depthWrite = false;
-		else if (listType == ListType_Punch_Through)
-			// Z Write Disable seems to be ignored for punch-through.
-			st.depthWrite = true;
-		else
-			st.depthWrite = !poly.isp.ZWriteDis;
-		if (listType == ListType_Opaque || listType == ListType_Punch_Through)
-			st.stencilMode = poly.pcw.Shadow != 0 ? 2 : 1;
-		else
-			st.stencilMode = 0;
-		st.triangleList = sortTriangles && !config::PerStripSorting;
+		{
+			// Per-pixel mode (Vulkan OITPipelineManager::CreatePipeline)
+			if (listType == ListType_Punch_Through || (listType == ListType_Translucent && sortTriangles))
+				st.depthFunc = 6;
+			else
+				st.depthFunc = poly.isp.DepthMode;
+			if (listType == ListType_Punch_Through)
+				st.depthWrite = true;
+			else
+				st.depthWrite = !poly.isp.ZWriteDis;
+			if (v.oitPass == 1 && listType != ListType_Translucent)
+			{
+				// The colour pass draws again over the depth of the depth pass: equal depths must pass
+				if (st.depthFunc == 4)		// greater
+					st.depthFunc = 6;
+				else if (st.depthFunc == 1)	// less
+					st.depthFunc = 3;
+				else if (st.depthFunc == 5 && st.depthWrite)	// not equal
+					st.depthFunc = 7;
+			}
+			if (v.oitPass == 0 && listType != ListType_Translucent)
+				st.stencilMode = poly.pcw.Shadow != 0 ? 2 : 1;
+			else if (v.oitPass == 1)
+				st.stencilMode = v.stencilTest;
+			else
+				st.stencilMode = 0;
+			st.triangleList = false;
+		}
 		metal::setState(st);
+
+		if (v.oitPass == 2)
+		{
+			// sequence number of the translucent fragments: polygon number << 17 + vertex index
+			const u32 firstVertexIdx = rendContext->idx[rendContext->global_param_tr[0].first];
+			metal::setPolyNumber((int)((&poly - &rendContext->global_param_tr[0]) << 17) - (int)firstVertexIdx);
+		}
 
 		if (poly.pcw.Texture)
 		{
-			TSP tsp = poly.tsp;
-			if (poly.texture != nullptr && poly.texture->gpuPalette)
+			TSP tsp = tsp0;
+			if (texture != nullptr && texture->gpuPalette)
 				tsp.FilterMode = 0;
 			else if (config::TextureFiltering == 1)
 				tsp.FilterMode = 0;
@@ -462,12 +520,179 @@ private:
 			sd.flipV = tsp.FlipV;
 			if (sd.linear && listType != ListType_Punch_Through && config::AnisotropicFiltering > 1)
 				sd.anisotropy = config::AnisotropicFiltering;
-			const MetalTexture *tex = static_cast<const MetalTexture *>(poly.texture);
+			const MetalTexture *tex = static_cast<const MetalTexture *>(texture);
 			metal::bindTexture(tex != nullptr ? tex->getHandle() : nullptr, sd);
 		}
 		metal::drawIndexed(first, count);
 	}
 
+	// ---- per-pixel mode ----
+
+	void drawOitList(u32 listType, bool sortTriangles, int pass, const std::vector<PolyParam>& polys, u32 first, u32 last)
+	{
+		if (first == last)
+			return;
+		const PolyParam *end = polys.data() + last;
+		for (const PolyParam *pp = &polys[first]; pp != end; pp++)
+		{
+			if (pp->count <= 2)
+				continue;
+			if (pass == 0 && listType == ListType_Translucent && pp->isp.ZWriteDis)
+				continue;	// translucent depth-only pass: nothing to write
+			PolyVariant v;
+			v.oitPass = pass;
+			if (pass == 1 && listType != ListType_Translucent && pp->pcw.Shadow != 0 && modVolsInPass)
+			{
+				// Pixels inside a modifier volume (stencil == 0x81): second volume parameters or darker
+				const bool twoVolumes = pp->tsp1.full != (u32)-1 || pp->tcw1.full != (u32)-1;
+				PolyVariant inside = v;
+				inside.area1 = twoVolumes;
+				inside.shadowed = !twoVolumes;
+				inside.stencilTest = 3;
+				drawPoly(listType, sortTriangles, *pp, pp->first, pp->count, inside);
+				v.stencilTest = 4;
+			}
+			drawPoly(listType, sortTriangles, *pp, pp->first, pp->count, v);
+		}
+	}
+
+	// Builds the opaque modifier volumes in the stencil buffer (no final pass in per-pixel mode),
+	// or applies the translucent ones to the per-pixel lists
+	template<bool Translucent>
+	void drawOitModVols(const std::vector<ModifierVolumeParam>& volumes, u32 first, u32 count)
+	{
+		if (count == 0 || rendContext->modtrig.empty() || !config::ModifierVolumes)
+			return;
+		const ModifierVolumeParam *params = &volumes[first];
+		int modBase = -1;
+		for (u32 cmv = 0; cmv < count; cmv++)
+		{
+			const ModifierVolumeParam& param = params[cmv];
+			if (param.count == 0)
+				continue;
+			if (param.isNaomi2())
+				continue;	// TODO Naomi 2
+			const u32 mvMode = param.isp.DepthMode;
+			if (modBase == -1)
+				modBase = param.first;
+			const metal::ModVolMode mode = !param.isp.VolumeLast && mvMode > 0 ? metal::ModVolMode::Or : metal::ModVolMode::Xor;
+			if (Translucent)
+			{
+				metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
+				metal::drawTrModVol(mode, param.isp.CullMode, param.first, param.count);
+			}
+			else
+			{
+				setTileClipScissor(param.tileclip);
+				metal::drawModVol(mode, param.isp.CullMode, param.first, param.count);
+				modVolsInPass = true;
+			}
+			if (mvMode == 1 || mvMode == 2)
+			{
+				// Sum the area
+				const metal::ModVolMode sum = mvMode == 1 ? metal::ModVolMode::Inclusion : metal::ModVolMode::Exclusion;
+				if (Translucent)
+				{
+					metal::oitAppendBarrier();
+					metal::drawTrModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase);
+					metal::oitAppendBarrier();
+				}
+				else
+					metal::drawModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase);
+				modBase = -1;
+			}
+		}
+	}
+
+	// Same structure as the Vulkan OITDrawer::Draw
+	bool drawOit(rend_context *ctx, metal::Handle fogTexture, metal::Handle paletteTexture, metal::Handle rttTarget)
+	{
+		const int width = ctx->framebufferWidth;
+		const int height = ctx->framebufferHeight;
+		if (!metal::oitBeginFrame(rttTarget, width, height, ctx->clearFramebuffer))
+			return false;
+
+		dithering = config::EmulateFramebuffer && ctx->fb_W_CTRL.fb_dither && ctx->fb_W_CTRL.fb_packmode <= 3;
+		metal::FragmentUniforms frag = makeFragmentUniforms();
+		frag.shadeScale = FPU_SHAD_SCALE.scale_factor / 256.f;
+
+		matrices.CalcMatrices(ctx, width, height);
+		baseScissor = matrices.getBaseScissor();
+		setFirstProvokingVertex(*ctx);
+
+		metal::VertexUniforms vtx;
+		memcpy(vtx.ndcMat, glm::value_ptr(matrices.GetNormalMatrix()), sizeof(vtx.ndcMat));
+		metal::uploadGeometry(ctx->verts.data(), ctx->verts.size() * sizeof(Vertex),
+				ctx->idx.data(), ctx->idx.size() * sizeof(u32));
+		if (config::ModifierVolumes && !ctx->modtrig.empty())
+			metal::uploadModVolGeometry(ctx->modtrig.data(), ctx->modtrig.size() * sizeof(ModTriangle));
+
+		// Translucent polygon parameters for the resolve pass
+		trPolyParams.resize(ctx->global_param_tr.size() * 2);
+		for (size_t i = 0; i < ctx->global_param_tr.size(); i++)
+		{
+			const PolyParam& pp = ctx->global_param_tr[i];
+			trPolyParams[i * 2] = (pp.tsp.full & 0xffff00c0) | ((pp.isp.full >> 16) & 0xe400) | ((pp.pcw.full >> 7) & 1);
+			trPolyParams[i * 2 + 1] = pp.tsp1.full;
+		}
+		metal::oitUploadPolyParams(trPolyParams.data(), trPolyParams.size());
+		metal::setFrameUniforms(vtx, frag, fogTexture, paletteTexture);
+
+		RenderPass previous{};
+		const size_t passCount = ctx->render_passes.size();
+		for (size_t i = 0; i < passCount; i++)
+		{
+			const RenderPass& current = ctx->render_passes[i];
+			const bool finalPass = i + 1 == passCount;
+			if (i > 0)
+				metal::oitBeginGeometryPass();
+			modVolsInPass = false;
+
+			// Depth and stencil
+			drawOitList(ListType_Opaque, false, 0, ctx->global_param_op, previous.op_count, current.op_count);
+			drawOitList(ListType_Punch_Through, false, 0, ctx->global_param_pt, previous.pt_count, current.pt_count);
+			drawOitModVols<false>(ctx->global_param_mvo, previous.mvo_count, current.mvo_count - previous.mvo_count);
+
+			// Colour
+			drawOitList(ListType_Opaque, false, 1, ctx->global_param_op, previous.op_count, current.op_count);
+			drawOitList(ListType_Punch_Through, false, 1, ctx->global_param_pt, previous.pt_count, current.pt_count);
+
+			// Translucent
+			bool appended = false;
+			if (current.autosort)
+			{
+				if (current.tr_count > previous.tr_count)
+				{
+					metal::oitBeginAppendPass();
+					drawOitList(ListType_Translucent, true, 2, ctx->global_param_tr, previous.tr_count, current.tr_count);
+					if (current.mv_op_tr_shared)
+						drawOitModVols<true>(ctx->global_param_mvo, previous.mvo_count, current.mvo_count - previous.mvo_count);
+					else
+						drawOitModVols<true>(ctx->global_param_mvo_tr, previous.mvo_tr_count, current.mvo_tr_count - previous.mvo_tr_count);
+					appended = true;
+				}
+			}
+			else
+				drawOitList(ListType_Translucent, false, 1, ctx->global_param_tr, previous.tr_count, current.tr_count);
+
+			if (appended || (dithering && finalPass))
+				metal::oitResolve(dithering && finalPass);
+
+			if (!finalPass && current.tr_count > previous.tr_count)
+			{
+				// Translucent depth-only pass: the next render pass might need it
+				metal::oitBeginGeometryPass();
+				drawOitList(ListType_Translucent, current.autosort, 0, ctx->global_param_tr, previous.tr_count, current.tr_count);
+			}
+			previous = current;
+		}
+		metal::endGameFrame();
+		rendContext = nullptr;
+		return true;
+	}
+
+	std::vector<u32> trPolyParams;
+	bool modVolsInPass = false;
 	rend_context *rendContext = nullptr;
 	TransformMatrix matrices;
 	Rect baseScissor;
@@ -484,7 +709,7 @@ public:
 	bool Init() override
 	{
 		NOTICE_LOG(RENDERER, "MetalRenderer::Init");
-		if (!metal::init())
+		if (!metal::init(config::PerPixelLayers, config::PixelBufferSize))
 			return false;
 		instance = this;
 		metal::setLastFrameCallback([]() {

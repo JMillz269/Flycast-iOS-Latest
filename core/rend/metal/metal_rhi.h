@@ -34,7 +34,8 @@ struct FragmentUniforms
 	float ditherDivisor[4];
 	float alphaTestValue;
 	float fogDensity;
-	float pad[2];
+	float shadeScale;		// per-pixel mode: colour scale of shadowed pixels
+	float pad;
 };
 
 struct PolyConstants
@@ -71,9 +72,13 @@ struct DrawState
 	// depth / stencil
 	int depthFunc = 7;		// DC depth mode 0 - 7 (never, less, equal, lequal, greater, nequal, gequal, always)
 	bool depthWrite = true;
-	int stencilMode = 0;	// 0 = off, 1 = write 0, 2 = write 0x80
+	int stencilMode = 0;	// 0 = off, 1 = write 0, 2 = write 0x80, 3 = test == 0x81, 4 = test != 0x81
 	// topology
 	bool triangleList = false;	// otherwise triangle strip with primitive restart
+	// per-pixel (OIT) mode
+	int oitPass = -1;		// -1 = normal renderer, 0 = depth/stencil, 1 = colour, 2 = translucent append
+	bool shadowed = false;	// opaque pixel inside a modifier volume: darken
+	bool area1 = false;		// two-volume polygon: use the second set of vertex colours and uv
 };
 
 struct SamplerDesc
@@ -87,7 +92,8 @@ struct SamplerDesc
 	int anisotropy = 1;	// 1 = off
 };
 
-bool init();
+// perPixelLayers / pixelBufferBytes: per-pixel mode settings (maximum layers per pixel, fragment buffer size)
+bool init(int perPixelLayers, int64_t pixelBufferBytes);
 void term();
 // CPU time spent in Renderer::Process, for the periodic performance log
 void noteProcessTime(double milliseconds);
@@ -129,6 +135,25 @@ void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t 
 void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount);
 // Darkens the pixels left inside the volumes: draws indices [0, 4) of the main geometry (the background quad)
 void drawModVolFinal(float shadowAlpha);
+
+// ---- Per-pixel translucency (same algorithm as the Vulkan OIT renderer) ----
+// Frame flow, for each Dreamcast render pass: geometry pass (depth + stencil prepass of opaque/punch-through,
+// opaque modifier volumes, colour pass) -> append pass (translucent fragments into per-pixel lists,
+// translucent modifier volumes) -> resolve (sort and blend) -> [depth-only translucent pass if not the last].
+// Starts the frame and the first geometry pass. rttTarget: render to this texture, else to the game target.
+bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor);
+// Geometry pass of the following render passes, and the translucent depth-only pass (everything is loaded)
+void oitBeginGeometryPass();
+// Resets the pixel counter and starts the translucent append pass
+void oitBeginAppendPass();
+// Makes the previous translucent modifier volume steps visible to the next ones
+void oitAppendBarrier();
+void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount);
+void oitResolve(bool dithering);
+// 2 words per translucent polygon (tsp/isp/pcw, tsp1), see the Vulkan OIT renderer
+void oitUploadPolyParams(const uint32_t *data, size_t words);
+void setPolyNumber(int polyNumber);
+bool oitFrameActive();
 
 // Called by the ImGui driver when the menu is open, to draw the last emulated frame behind it
 void setLastFrameCallback(void (*callback)());

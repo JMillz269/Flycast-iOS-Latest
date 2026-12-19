@@ -28,6 +28,8 @@ constant bool kDithering      [[function_constant(10)]];
 constant int  kShadInstr      [[function_constant(11)]];
 constant int  kFogCtrl        [[function_constant(12)]];
 constant int  kPalette        [[function_constant(13)]];
+constant bool kShadowed      [[function_constant(14)]];	// per-pixel mode: opaque pixel inside a modifier volume
+constant int  kMvMode        [[function_constant(15)]];	// per-pixel translucent modifier volume mode
 constant bool kRotate         [[function_constant(20)]];
 constant bool kQuadIgnoreAlpha [[function_constant(21)]];
 
@@ -50,6 +52,7 @@ struct VtxOut
 	float4 baseSmooth;
 	float4 offsSmooth;
 	float3 uv;
+	uint polyIndex [[flat]];	// per-pixel mode: translucent polygon number << 17 + vertex index
 };
 
 struct VtxUniforms
@@ -66,6 +69,7 @@ struct FragUniforms
 	float4 ditherDivisor;
 	float alphaTestValue;
 	float fogDensity;
+	float shadeScale;
 };
 
 struct FragOut
@@ -81,10 +85,11 @@ struct PolyConsts
 	float paletteIndex;
 };
 
-vertex VtxOut mainVertex(VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
+static VtxOut transformVertex(VtxIn in, constant VtxUniforms& u)
 {
 	float4 vpos = u.ndcMat * float4(in.pos, 1.0);
 	VtxOut o;
+	o.polyIndex = 0;
 	o.baseFlat = in.base;
 	o.offsFlat = in.offs;
 	o.baseSmooth = in.base;
@@ -102,6 +107,30 @@ vertex VtxOut mainVertex(VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer
 	vpos.y = -vpos.y;
 	o.position = vpos;
 	return o;
+}
+
+struct QuadOutFS
+{
+	float4 position [[position]];
+};
+
+vertex VtxOut mainVertex(VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
+{
+	return transformVertex(in, u);
+}
+
+vertex VtxOut oitVertex(VtxIn in [[stage_in]], uint vid [[vertex_id]], constant VtxUniforms& u [[buffer(1)]],
+		constant int& polyNumber [[buffer(3)]])
+{
+	VtxOut o = transformVertex(in, u);
+	o.polyIndex = uint(polyNumber + int(vid));
+	return o;
+}
+
+static float depthFromW(float w)
+{
+	w = 100000.0 * w;
+	return log2(1.0 + max(w, -0.999999)) / 34.0;
 }
 
 float fogMode2(float w, float density, texture2d<float> fogTex, sampler fogSampler)
@@ -137,15 +166,10 @@ float4 palettePixelBilinear(float2 coords, float paletteIndex, texture2d<float> 
 	return mix(temp0, temp1, weight.y);
 }
 
-fragment FragOut mainFragment(VtxOut in [[stage_in]],
-		constant FragUniforms& u [[buffer(0)]],
-		constant PolyConsts& pc [[buffer(1)]],
-		texture2d<float> tex [[texture(0)]],
-		texture2d<float> fogTex [[texture(1)]],
-		texture2d<float> palTex [[texture(2)]],
-		sampler texSampler [[sampler(0)]],
-		sampler fogSampler [[sampler(1)]],
-		sampler palSampler [[sampler(2)]])
+// Polygon shading shared by all passes. May discard.
+static float4 shadeColor(VtxOut in, constant FragUniforms& u, constant PolyConsts& pc,
+		texture2d<float> tex, texture2d<float> fogTex, texture2d<float> palTex,
+		sampler texSampler, sampler fogSampler, sampler palSampler)
 {
 	// Clip inside the box
 	if (kInsideClip) {
@@ -201,6 +225,9 @@ fragment FragOut mainFragment(VtxOut in [[stage_in]],
 			color.rgb += offset.rgb;
 	}
 
+	if (kShadowed)
+		color.rgb *= u.shadeScale;
+
 	if (kClamping)
 		color = clamp(color, u.colorClampMin, u.colorClampMax);
 
@@ -232,10 +259,233 @@ fragment FragOut mainFragment(VtxOut in [[stage_in]],
 		float4 dv = float4(r, r, r, 1.0) / u.ditherDivisor;
 		color = clamp(floor(color * 255.0 + dv) / 255.0, 0.0, 1.0);
 	}
+	return color;
+}
+
+#define SHADE_ARGS \
+		constant FragUniforms& u [[buffer(0)]], \
+		constant PolyConsts& pc [[buffer(1)]], \
+		texture2d<float> tex [[texture(0)]], \
+		texture2d<float> fogTex [[texture(1)]], \
+		texture2d<float> palTex [[texture(2)]], \
+		sampler texSampler [[sampler(0)]], \
+		sampler fogSampler [[sampler(1)]], \
+		sampler palSampler [[sampler(2)]]
+#define SHADE_CALL(in) shadeColor(in, u, pc, tex, fogTex, palTex, texSampler, fogSampler, palSampler)
+
+fragment FragOut mainFragment(VtxOut in [[stage_in]], SHADE_ARGS)
+{
 	FragOut out;
-	out.color = color;
-	float w = 100000.0 * in.uv.z;
-	out.depth = log2(1.0 + max(w, -0.999999)) / 34.0;
+	out.color = SHADE_CALL(in);
+	out.depth = depthFromW(in.uv.z);
+	return out;
+}
+
+// ---- per-pixel translucency (same algorithm as the Vulkan OIT renderer) ----
+struct OitOpaqueOut
+{
+	float4 color   [[color(0)]];
+	float depthCopy [[color(1)]];	// read by the translucent pass for the manual depth test
+	float depth    [[depth(any)]];
+};
+
+// Opaque, punch-through and translucent depth passes, opaque colour pass
+fragment OitOpaqueOut oitOpaqueFragment(VtxOut in [[stage_in]], SHADE_ARGS)
+{
+	OitOpaqueOut out;
+	out.color = SHADE_CALL(in);
+	out.depth = depthFromW(in.uv.z);
+	out.depthCopy = out.depth;
+	return out;
+}
+
+struct Pixel
+{
+	uint color;
+	float depth;
+	uint seq_num;
+	uint next;
+};
+
+struct OitUniforms
+{
+	uint pixelBufferSize;	// in pixels
+	uint viewportWidth;		// pointer buffer stride
+};
+
+#define EOL 0xFFFFFFFFu
+#define SHADOW_STENCIL 0x40000000u
+#define SHADOW_ACC 0x80000000u
+
+static uint packColors(float4 v)
+{
+	return (uint(round(v.r * 255.0)) << 24) | (uint(round(v.g * 255.0)) << 16) | (uint(round(v.b * 255.0)) << 8) | uint(round(v.a * 255.0));
+}
+
+static float4 unpackColors(uint u)
+{
+	return float4(float((u >> 24) & 255u), float((u >> 16) & 255u), float((u >> 8) & 255u), float(u & 255u)) / 255.0;
+}
+
+static uint getPolyNumber(Pixel p) { return (p.seq_num & 0x3FFFFFFFu) >> 17; }
+static uint getPolyIndex(Pixel p) { return p.seq_num & 0x3FFFFFFFu; }
+
+// Translucent polygons: append the shaded fragment to the pixel's linked list
+fragment void oitAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS,
+		texture2d<float> depthTex [[texture(3)]],
+		device Pixel *pixels [[buffer(4)]],
+		device atomic_uint *pointers [[buffer(5)]],
+		device atomic_uint *counter [[buffer(6)]],
+		constant OitUniforms& ou [[buffer(8)]])
+{
+	const uint2 coords = uint2(in.position.xy);
+	const float depth = depthFromW(in.uv.z);
+	// Manual depth test against the opaque geometry
+	if (depth < depthTex.read(coords).r)
+		discard_fragment();
+	const float4 color = SHADE_CALL(in);
+
+	const uint idx = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+	if (idx >= ou.pixelBufferSize)
+		// buffer overflow
+		discard_fragment();
+	Pixel pixel;
+	pixel.color = packColors(clamp(color, 0.0, 1.0));
+	pixel.depth = depth;
+	pixel.seq_num = in.polyIndex;
+	pixel.next = atomic_exchange_explicit(&pointers[coords.x + coords.y * ou.viewportWidth], idx, memory_order_relaxed);
+	pixels[idx] = pixel;
+}
+
+// tsp_isp_pcw / tsp1 packed as in the Vulkan renderer
+#define GET_TSP(pp, area1) ((area1) ? (pp).y : (pp).x)
+#define getSrcBlendFunc(pp, area1) ((GET_TSP(pp, area1) >> 29) & 7u)
+#define getDstBlendFunc(pp, area1) ((GET_TSP(pp, area1) >> 26) & 7u)
+#define getSrcSelect(pp, area1) (((GET_TSP(pp, area1) >> 25) & 1u) != 0)
+#define getDstSelect(pp, area1) (((GET_TSP(pp, area1) >> 24) & 1u) != 0)
+#define getShadowEnable(pp) (((pp).x & 1u) != 0)
+#define isTwoVolumes(pp) ((pp).y != 0xFFFFFFFFu)
+
+static float4 blendCoef(uint mode, float4 srcColor, float4 dstColor, bool src)
+{
+	switch (mode)
+	{
+	case 0: return float4(0.0);
+	case 1: return float4(1.0);
+	case 2: return src ? dstColor : srcColor;
+	case 3: return float4(1.0) - (src ? dstColor : srcColor);
+	case 4: return float4(srcColor.a);
+	case 5: return float4(1.0 - srcColor.a);
+	case 6: return float4(dstColor.a);
+	default: return float4(1.0 - dstColor.a);
+	}
+}
+
+struct ResolveOut
+{
+	float4 color [[color(0)]];
+};
+
+vertex QuadOutFS fullscreenVertex(uint vid [[vertex_id]])
+{
+	// one triangle covering the viewport
+	QuadOutFS o;
+	const float2 p = float2((vid << 1) & 2, vid & 2);
+	o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+	return o;
+}
+
+// Sort the pixel's fragments and blend them back to front over the opaque colour
+fragment ResolveOut oitResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0)]],
+		constant FragUniforms& u [[buffer(0)]],
+		device const Pixel *pixels [[buffer(4)]],
+		device uint *pointers [[buffer(5)]],
+		device const uint2 *trParams [[buffer(7)]],
+		constant OitUniforms& ou [[buffer(8)]])
+{
+	const uint2 coords = uint2(in.position.xy);
+	const uint ptrIndex = coords.x + coords.y * ou.viewportWidth;
+	uint pixel_list[MAX_PIXELS_PER_FRAGMENT];
+
+	int count = 0;
+	uint idx = pointers[ptrIndex];
+	if (idx != EOL)
+	{
+		pixel_list[0] = idx;
+		count = 1;
+		idx = pixels[idx].next;
+		for (; idx != EOL && count < MAX_PIXELS_PER_FRAGMENT; count++)
+		{
+			const float depth = pixels[idx].depth;
+			const uint index = getPolyIndex(pixels[idx]);
+			int j = count - 1;
+			float jdepth = pixels[pixel_list[j]].depth;
+			uint jindex = getPolyIndex(pixels[pixel_list[j]]);
+			while (j >= 0 && (jdepth > depth || (jdepth == depth && jindex > index)))
+			{
+				pixel_list[j + 1] = pixel_list[j];
+				j--;
+				if (j >= 0)
+				{
+					jdepth = pixels[pixel_list[j]].depth;
+					jindex = getPolyIndex(pixels[pixel_list[j]]);
+				}
+			}
+			pixel_list[j + 1] = idx;
+			idx = pixels[idx].next;
+		}
+	}
+
+	float4 finalColor = opaque;
+	float4 secondaryBuffer = float4(0.0);
+	for (int i = 0; i < count; i++)
+	{
+		const Pixel pixel = pixels[pixel_list[i]];
+		const uint2 pp = trParams[getPolyNumber(pixel)];
+		bool area1 = false;
+		bool shadowed = false;
+		if ((pixel.seq_num & SHADOW_ACC) == SHADOW_ACC)
+		{
+			if (isTwoVolumes(pp))
+				area1 = true;
+			else
+				shadowed = true;
+		}
+		float4 srcColor;
+		if (getSrcSelect(pp, area1))
+			srcColor = secondaryBuffer;
+		else
+		{
+			srcColor = unpackColors(pixel.color);
+			if (shadowed)
+				srcColor.rgb *= u.shadeScale;
+		}
+		const float4 dstColor = getDstSelect(pp, area1) ? secondaryBuffer : finalColor;
+		const float4 srcCoef = blendCoef(getSrcBlendFunc(pp, area1), srcColor, dstColor, true);
+		const float4 dstCoef = blendCoef(getDstBlendFunc(pp, area1), srcColor, dstColor, false);
+		const float4 result = clamp(dstColor * dstCoef + srcColor * srcCoef, 0.0, 1.0);
+		if (getDstSelect(pp, area1))
+			secondaryBuffer = result;
+		else
+			finalColor = result;
+	}
+
+	if (kDithering)
+	{
+		float ditherTable[16] = {
+			5., 13.,  7., 15.,
+			9.,  1., 11.,  3.,
+			6., 14.,  4., 12.,
+			10., 2.,  8.,  0.
+		};
+		const float r = ditherTable[int(fmod(in.position.y, 4.0)) * 4 + int(fmod(in.position.x, 4.0))];
+		const float4 dv = float4(r, r, r, 1.0) / u.ditherDivisor;
+		finalColor = clamp(floor(finalColor * 255.0 + dv) / 255.0, 0.0, 1.0);
+	}
+	// Reset the list for the next pass
+	pointers[ptrIndex] = EOL;
+	ResolveOut out;
+	out.color = finalColor;
 	return out;
 }
 
@@ -276,6 +526,48 @@ fragment ModVolFragOut modVolFragment(ModVolOut in [[stage_in]], constant float&
 	float w = 100000.0 * in.depthW;
 	out.depth = log2(1.0 + max(w, -0.999999)) / 34.0;
 	return out;
+}
+
+// Per-pixel mode: modifier volumes applied to the translucent fragments (Vulkan OITTranslucentModvolShader)
+fragment void oitTrModVolFragment(ModVolOut in [[stage_in]],
+		device Pixel *pixels [[buffer(4)]],
+		device const uint *pointers [[buffer(5)]],
+		device const uint2 *trParams [[buffer(7)]],
+		constant OitUniforms& ou [[buffer(8)]])
+{
+	const float depth = depthFromW(in.depthW);
+	const uint2 coords = uint2(in.position.xy);
+	uint idx = pointers[coords.x + coords.y * ou.viewportWidth];
+	int list_len = 0;
+	while (idx != EOL && list_len < MAX_PIXELS_PER_FRAGMENT)
+	{
+		const Pixel pixel = pixels[idx];
+		const uint2 pp = trParams[getPolyNumber(pixel)];
+		if (getShadowEnable(pp))
+		{
+			device atomic_uint *seq = (device atomic_uint *)&pixels[idx].seq_num;
+			if (kMvMode == 0) {			// xor
+				if (depth >= pixel.depth)
+					atomic_fetch_xor_explicit(seq, SHADOW_STENCIL, memory_order_relaxed);
+			}
+			else if (kMvMode == 1) {	// or
+				if (depth >= pixel.depth)
+					atomic_fetch_or_explicit(seq, SHADOW_STENCIL, memory_order_relaxed);
+			}
+			else if (kMvMode == 2) {	// inclusion
+				const uint prev = atomic_fetch_and_explicit(seq, ~SHADOW_STENCIL, memory_order_relaxed);
+				if ((prev & (SHADOW_STENCIL | SHADOW_ACC)) == SHADOW_STENCIL)
+					atomic_store_explicit(seq, pixel.seq_num | SHADOW_ACC, memory_order_relaxed);
+			}
+			else {						// exclusion
+				const uint prev = atomic_fetch_and_explicit(seq, ~(SHADOW_STENCIL | SHADOW_ACC), memory_order_relaxed);
+				if ((prev & (SHADOW_STENCIL | SHADOW_ACC)) == SHADOW_ACC)
+					atomic_store_explicit(seq, pixel.seq_num | SHADOW_ACC, memory_order_relaxed);
+			}
+		}
+		idx = pixel.next;
+		list_len++;
+	}
 }
 
 // ---- screen quad ----

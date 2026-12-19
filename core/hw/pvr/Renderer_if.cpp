@@ -445,6 +445,7 @@ static void rend_create_renderer()
 #endif
 #ifdef USE_METAL
 	case RenderType::Metal:
+	case RenderType::Metal_OIT:
 		renderer = rend_Metal();
 		break;
 #endif

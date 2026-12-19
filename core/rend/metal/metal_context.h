@@ -44,7 +44,7 @@ public:
 	std::string getDriverName() override { return "Metal"; }
 	std::string getDriverVersion() override;
 	bool isAMD() override { return false; }
-	bool hasPerPixel() override { return false; }
+	bool hasPerPixel() override { return true; }
 	void resize() override;
 
 	id<MTLDevice> getDevice() const { return device; }

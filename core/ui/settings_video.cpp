@@ -55,6 +55,10 @@ void gui_settings_video()
 		renderApi = Metal;
 		perPixel = false;
 		break;
+	case RenderType::Metal_OIT:
+		renderApi = Metal;
+		perPixel = true;
+		break;
 	case RenderType::DirectX9:
 		renderApi = DirectX9;
 		perPixel = false;
@@ -446,7 +450,7 @@ void gui_settings_video()
     	config::RendererType = perPixel ? RenderType::Vulkan_OIT : RenderType::Vulkan;
     	break;
     case Metal:
-    	config::RendererType = RenderType::Metal;
+    	config::RendererType = perPixel ? RenderType::Metal_OIT : RenderType::Metal;
     	break;
     case DirectX9:
     	config::RendererType = RenderType::DirectX9;

@@ -53,7 +53,10 @@ public:
 
 	// Returns false if no drawable is available (the frame must then be skipped)
 	bool beginFrame();
-	bool isFrameActive() const { return commandBuffer != nil; }
+	bool isFrameActive() const { return drawable != nil; }
+	id<CAMetalDrawable> getDrawable() const { return drawable; }
+	// Residency set of the layer's drawables, for the Metal 4 queue (nil if unavailable)
+	id<MTLResidencySet> getLayerResidencySet() const API_AVAILABLE(ios(26.0), macos(26.0), tvos(26.0)) { return layer.residencySet; }
 	id<MTLCommandBuffer> getCommandBuffer() const { return commandBuffer; }
 	MTLRenderPassDescriptor *getRenderPassDescriptor() const { return passDescriptor; }
 

@@ -721,6 +721,7 @@ public:
 
 	void Term() override
 	{
+		finishPendingWrites();
 		textureCache.Clear();
 		for (metal::Handle& h : fogRing) {
 			metal::releaseHandle(h);
@@ -759,6 +760,8 @@ public:
 	void Process(TA_context *ctx) override
 	{
 		const auto processStart = std::chrono::steady_clock::now();
+		// the textures of this frame may be the results of the previous render to texture
+		finishPendingWrites();
 		rendContext = &ctx->rend;
 		if (!ctx->rend.isRTT)
 		{
@@ -809,6 +812,8 @@ public:
 
 	void RenderFramebuffer(const FramebufferInfo& info) override
 	{
+		// with framebuffer emulation, the frame to display is the last one written to VRAM
+		finishPendingWrites();
 		rendContext = nullptr;
 		metal::releaseHandle(framebufferTexture);
 		framebufferTexture = nullptr;
@@ -933,28 +938,71 @@ private:
 		Rect finalClip;
 		getWriteFBToVramParams(*rendContext, scaledSize, finalClip);
 
-		PixelBuffer<u32> frame;
-		frame.init(width, height);
-		if (!metal::readRenderTexture(nullptr, width, height, frame.data()))
+		// The GPU copies the frame in the background; it's written to VRAM before anything reads it
+		PendingWrite pw{};
+		pw.readback = metal::beginReadback(nullptr, width, height);
+		if (pw.readback == nullptr)
 			return;
+		pw.framebuffer = true;
+		pw.width = width;
+		pw.height = height;
+		pw.scaledWidth = scaledSize.x;
+		pw.scaledHeight = scaledSize.y;
+		pw.address = rendContext->fb_W_SOF1 & VRAM_MASK;
+		pw.ctrl = rendContext->fb_W_CTRL;
+		pw.lineStride = rendContext->fb_W_LINESTRIDE * 8;
+		pw.clip = finalClip;
+		pendingWrites.push_back(pw);
 		if (!fbWriteLogged) {
 			NOTICE_LOG(RENDERER, "Metal: framebuffer emulation, writing %d x %d (scaled %d x %d) to VRAM @ %06x",
-					width, height, scaledSize.x, scaledSize.y, rendContext->fb_W_SOF1 & VRAM_MASK);
+					width, height, scaledSize.x, scaledSize.y, pw.address);
 			fbWriteLogged = true;
 		}
-		if (scaledSize.x > 0 && scaledSize.y > 0 && (scaledSize.x != width || scaledSize.y != height))
+	}
+
+	// GPU results waiting to be written to emulated VRAM (render to texture copies, emulated framebuffer)
+	struct PendingWrite
+	{
+		metal::Readback readback;
+		bool framebuffer;
+		int width;
+		int height;
+		int scaledWidth;
+		int scaledHeight;
+		u32 address;
+		FB_W_CTRL_type ctrl;
+		u32 lineStride;
+		Rect clip;
+	};
+	std::vector<PendingWrite> pendingWrites;
+
+	// Writes the finished readbacks to VRAM. Called before anything reads VRAM: the texture cache
+	// (Process), the frame buffer display (RenderFramebuffer). The GPU is normally long done by then.
+	void finishPendingWrites()
+	{
+		for (PendingWrite& pw : pendingWrites)
 		{
-			PixelBuffer<u32> scaled;
-			scaled.init(scaledSize.x, scaledSize.y);
-			scaleBilinear(frame.data(), width, height, scaled.data(), scaledSize.x, scaledSize.y);
-			WriteFramebuffer(scaledSize.x, scaledSize.y, (u8 *)scaled.data(), rendContext->fb_W_SOF1 & VRAM_MASK,
-					rendContext->fb_W_CTRL, rendContext->fb_W_LINESTRIDE * 8, finalClip);
+			PixelBuffer<u32> pixels;
+			pixels.init(pw.width, pw.height);
+			if (!metal::finishReadback(pw.readback, pixels.data()))
+				continue;
+			if (!pw.framebuffer)
+			{
+				WriteTextureToVRam(pw.width, pw.height, (u8 *)pixels.data(), (u16 *)&vram[pw.address], pw.ctrl, pw.lineStride, pw.clip);
+			}
+			else if (pw.scaledWidth > 0 && pw.scaledHeight > 0 && (pw.scaledWidth != pw.width || pw.scaledHeight != pw.height))
+			{
+				PixelBuffer<u32> scaled;
+				scaled.init(pw.scaledWidth, pw.scaledHeight);
+				scaleBilinear(pixels.data(), pw.width, pw.height, scaled.data(), pw.scaledWidth, pw.scaledHeight);
+				WriteFramebuffer(pw.scaledWidth, pw.scaledHeight, (u8 *)scaled.data(), pw.address, pw.ctrl, pw.lineStride, pw.clip);
+			}
+			else
+			{
+				WriteFramebuffer(pw.width, pw.height, (u8 *)pixels.data(), pw.address, pw.ctrl, pw.lineStride, pw.clip);
+			}
 		}
-		else
-		{
-			WriteFramebuffer(width, height, (u8 *)frame.data(), rendContext->fb_W_SOF1 & VRAM_MASK,
-					rendContext->fb_W_CTRL, rendContext->fb_W_LINESTRIDE * 8, finalClip);
-		}
+		pendingWrites.clear();
 	}
 
 	static void scaleBilinear(const u32 *src, int sw, int sh, u32 *dst, int dw, int dh)
@@ -1027,13 +1075,19 @@ private:
 			}
 			if (!drawer.draw(rendContext, fogTexture, paletteTexture, rttBuffer))
 				return;
-			PixelBuffer<u32> tmpBuf;
-			tmpBuf.init(width, height);
-			if (!metal::readRenderTexture(rttBuffer, width, height, tmpBuf.data()))
+			// The GPU copies the result in the background; it's written to VRAM before the next frame reads it
+			PendingWrite pw{};
+			pw.readback = metal::beginReadback(rttBuffer, width, height);
+			if (pw.readback == nullptr)
 				return;
-			u16 *dst = (u16 *)&vram[textureAddr];
-			WriteTextureToVRam(width, height, (u8 *)tmpBuf.data(), dst, rendContext->fb_W_CTRL,
-					rendContext->fb_W_LINESTRIDE * 8, rendContext->fbClip);
+			pw.framebuffer = false;
+			pw.width = width;
+			pw.height = height;
+			pw.address = textureAddr;
+			pw.ctrl = rendContext->fb_W_CTRL;
+			pw.lineStride = rendContext->fb_W_LINESTRIDE * 8;
+			pw.clip = rendContext->fbClip;
+			pendingWrites.push_back(pw);
 		}
 	}
 

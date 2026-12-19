@@ -7,6 +7,8 @@
 #include "metal_context.h"
 #include "metal_shaders.h"
 #include "log/Log.h"
+#include "imgui.h"
+#include "imgui_impl_metal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -81,12 +83,17 @@ struct State
 	bool modVolInit = false;
 	// Metal 4 (iOS 26+, Apple A14 and newer): game rendering through MTL4 command buffers and argument tables
 	bool useM4 = false;
+	bool m4Present = false;	// the drawable is also rendered and presented on the Metal 4 queue
 	id encoder4 = nil;	// id<MTL4RenderCommandEncoder>
+	id screen4 = nil;	// id<MTL4RenderCommandEncoder> of the drawable
+	bool screenRecording = false;	// the current Metal 4 command buffer holds the screen pass
+	bool screenStarted = false;		// the drawable was cleared in this frame (a reopened pass loads it)
+	id<MTLRenderPipelineState> imguiPipeline = nil;
 	struct M4
 	{
 		id queue = nil;				// id<MTL4CommandQueue>
 		id commandBuffer = nil;		// id<MTL4CommandBuffer>, reused for every submission
-		id allocators[3] = {};		// id<MTL4CommandAllocator>, one per submission in flight
+		id allocators[4] = {};		// id<MTL4CommandAllocator>, one per submission in flight
 		id vertexTable = nil;		// id<MTL4ArgumentTable>
 		id fragmentTable = nil;
 		id residency = nil;			// id<MTLResidencySet>: every resource the GPU uses must be in it
@@ -94,13 +101,28 @@ struct State
 		uint64_t serial = 0;		// serial of the last submission
 		bool recording = false;
 		bool residencyDirty = false;
-		id<MTLBuffer> ring[3] = {};	// per-submission upload memory (geometry, uniforms)
+		id<MTLBuffer> ring[4] = {};	// per-submission upload memory (geometry, uniforms)
 		size_t ringOffset = 0;
 		int slot = 0;
 		// Metal 4 command buffers don't keep resources alive: released objects wait here until the GPU is done
 		struct Retired { id object; uint64_t serial; bool tracked; };
 		std::vector<Retired> retired;
+		// Pipeline compilation and cache
+		id compiler = nil;			// id<MTL4Compiler>: what it builds is captured for the on-disk archive
+		id plainCompiler = nil;		// id<MTL4Compiler> without capture, for the pipelines the archiver rejects
+		id serializer = nil;		// id<MTL4PipelineDataSetSerializer>
+		NSArray *archives = nil;	// NSArray<id<MTL4Archive>>: compiled pipelines of the previous sessions
+		std::vector<NSURL *> archiveURLs;
+		bool archiveDirty = false;
+		bool archiveFailed = false;
 	} m4;
+	// Unspecialized pipelines (Metal 4): one per shader variant, specialized for each blend mode
+	std::unordered_map<uint64_t, id<MTLRenderPipelineState>> unspecialized;
+	// Texture heaps: game textures are sub-allocated from them
+	std::vector<id<MTLHeap>> heaps;
+	bool heapsUnsupported = false;
+	std::atomic<bool> noSpecialization{false};	// fallbacks, should never be needed
+	std::atomic<bool> m4CompilerFailed{false};
 	NSUInteger vertexOffset = 0;
 	NSUInteger indexOffset = 0;
 	NSUInteger indexLength = 0;
@@ -144,7 +166,8 @@ constexpr int kStatFrames = 120;
 State *g = nullptr;
 
 constexpr MTLPixelFormat kDepthStencilFormat = MTLPixelFormatDepth32Float_Stencil8;
-constexpr int kInFlight = 3;
+// Metal 4 submissions in flight: a frame is two submissions (game, screen)
+constexpr int kInFlight = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Metal 4 backend. Used for the game rendering (game target, render to texture, per-pixel passes) when
@@ -220,7 +243,8 @@ M4_API static bool m4Begin()
 	return true;
 }
 
-M4_API static void m4Submit()
+// Submits the recorded command buffer. drawable: the screen pass renders to it, present it afterwards.
+M4_API static void m4Submit(id<CAMetalDrawable> drawable = nil)
 {
 	auto& m = g->m4;
 	if (!m.recording)
@@ -234,13 +258,40 @@ M4_API static void m4Submit()
 	}
 	MetalContext *ctx = MetalContext::Instance();
 	id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)m.queue;
-	// don't overwrite the game target while the classic queue is still presenting the previous frame
-	[queue waitForEvent:ctx->getPresentEvent() value:ctx->getPresentValue()];
-	[queue commit:&cb count:1];
+	if (!g->m4Present)
+	{
+		// don't overwrite the game target while the classic queue is still presenting the previous frame
+		[queue waitForEvent:ctx->getPresentEvent() value:ctx->getPresentValue()];
+	}
+	if (drawable != nil)
+		[queue waitForDrawable:drawable];	// the display may still be scanning it out
+	// GPU time of the game work, for the performance log (the screen pass isn't counted, as with classic Metal)
+	MTL4CommitOptions *options = [MTL4CommitOptions new];
+	if (drawable == nil)
+	{
+		State *state = g;
+		[options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+			if (g != state || feedback.error != nil)
+				return;
+			const double ms = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+			double expected = state->gpuMs.load();
+			while (!state->gpuMs.compare_exchange_weak(expected, expected + ms)) {}
+			state->gpuFrames++;
+		}];
+	}
+	[queue commit:&cb count:1 options:options];
 	m.serial++;
 	[queue signalEvent:m.event value:m.serial];
-	// the next presentation waits for this submission
-	ctx->setGameFrameSync(m.event, m.serial);
+	if (drawable != nil)
+	{
+		[queue signalDrawable:drawable];
+		[drawable present];
+	}
+	else if (!g->m4Present)
+	{
+		// the next classic presentation waits for this submission
+		ctx->setGameFrameSync(m.event, m.serial);
+	}
 	m.recording = false;
 }
 
@@ -291,8 +342,19 @@ M4_API static MTL4RenderPassDescriptor *m4PassDescriptor(MTLRenderPassDescriptor
 // (a macro: the MTLStages type only exists on iOS 26)
 #define kAllGraphicsStages (MTLStageVertex | MTLStageFragment | MTLStageBlit)
 
+// Only one encoder can be open: work encoded in the middle of the screen pass closes it (it's reopened with a load)
+M4_API static void m4EndScreenEncoder()
+{
+	if (g->screen4 != nil)
+	{
+		[(id<MTL4RenderCommandEncoder>)g->screen4 endEncoding];
+		g->screen4 = nil;
+	}
+}
+
 M4_API static bool m4StartRenderEncoder(MTLRenderPassDescriptor *rp)
 {
+	m4EndScreenEncoder();
 	id<MTL4RenderCommandEncoder> enc = [(id<MTL4CommandBuffer>)g->m4.commandBuffer renderCommandEncoderWithDescriptor:m4PassDescriptor(rp)];
 	if (enc == nil)
 		return false;
@@ -307,6 +369,7 @@ M4_API static bool m4StartRenderEncoder(MTLRenderPassDescriptor *rp)
 
 M4_API static id<MTL4ComputeCommandEncoder> m4StartCopyEncoder()
 {
+	m4EndScreenEncoder();
 	id<MTL4ComputeCommandEncoder> enc = [(id<MTL4CommandBuffer>)g->m4.commandBuffer computeCommandEncoder];
 	[enc barrierAfterQueueStages:kAllGraphicsStages beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
 	return enc;
@@ -420,6 +483,8 @@ static bool beginCommandBuffer()
 {
 	if (g->useM4)
 	{
+		if (g->m4.recording)
+			return true;	// the screen pass is being recorded: continue in the same command buffer
 		bool ok = false;
 		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
 			ok = m4Begin();
@@ -520,15 +585,41 @@ M4_API static bool m4Init(id<MTLDevice> device)
 	for (int i = 0; i < kInFlight; i++)
 		if (m.allocators[i] == nil)
 			return false;
-	[(id<MTL4CommandQueue>)m.queue addResidencySet:(id<MTLResidencySet>)m.residency];
+	// Pipeline compilers. The serializer captures the compiled pipelines for the on-disk archive.
+	MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+	sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+	m.serializer = [device newPipelineDataSetSerializerWithDescriptor:sd];
+	MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+	cd.label = @"flycast";
+	cd.pipelineDataSetSerializer = (id<MTL4PipelineDataSetSerializer>)m.serializer;
+	m.compiler = [device newCompilerWithDescriptor:cd error:&error];
+	MTL4CompilerDescriptor *pd = [MTL4CompilerDescriptor new];
+	pd.label = @"flycast (not archived)";
+	m.plainCompiler = [device newCompilerWithDescriptor:pd error:&error];
+	if (m.compiler == nil || m.plainCompiler == nil)
+	{
+		WARN_LOG(RENDERER, "Metal: Metal 4 compiler unavailable, using classic Metal: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return false;
+	}
+	id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)m.queue;
+	[queue addResidencySet:(id<MTLResidencySet>)m.residency];
+	// The screen too is rendered on this queue when the layer's drawables are available to it
+	id<MTLResidencySet> drawables = MetalContext::Instance()->getLayerResidencySet();
+	if (drawables != nil)
+	{
+		[queue addResidencySet:drawables];
+		g->m4Present = true;
+	}
 	return true;
 }
 
 M4_API static void m4Term()
 {
 	auto& m = g->m4;
+	m4EndScreenEncoder();
 	if (m.recording)
 		m4Submit();
+	g->screenRecording = false;
 	m4WaitFor(m.serial);
 	m.retired.clear();
 }
@@ -624,7 +715,7 @@ DrawState stateFromKey(uint64_t k)
 	return s;
 }
 
-MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError **error)
+static MTLFunctionConstantValues *constantValues(const DrawState& s)
 {
 	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
 	setBool(cv, s.gouraud, 0);
@@ -642,13 +733,23 @@ MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError 
 	setInt(cv, s.fog, 12);
 	setInt(cv, s.palette, 13);
 	setBool(cv, s.shadowed, 14);
+	return cv;
+}
 
-	NSString *vsName = s.oitPass == 2 ? @"oitVertex" : @"mainVertex";
-	NSString *fsName = s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
-	id<MTLFunction> vs = [g->library newFunctionWithName:vsName constantValues:cv error:error];
+static NSString *vertexFunctionName(const DrawState& s) {
+	return s.oitPass == 2 ? @"oitVertex" : @"mainVertex";
+}
+static NSString *fragmentFunctionName(const DrawState& s) {
+	return s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
+}
+
+MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError **error)
+{
+	MTLFunctionConstantValues *cv = constantValues(s);
+	id<MTLFunction> vs = [g->library newFunctionWithName:vertexFunctionName(s) constantValues:cv error:error];
 	if (vs == nil)
 		return nil;
-	id<MTLFunction> fs = [g->library newFunctionWithName:fsName constantValues:cv error:error];
+	id<MTLFunction> fs = [g->library newFunctionWithName:fragmentFunctionName(s) constantValues:cv error:error];
 	if (fs == nil)
 		return nil;
 	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -695,29 +796,279 @@ MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError 
 	return d;
 }
 
-// ---- Pipeline cache ----
-// Every pipeline variant a game needed is remembered (its key) and its compiled GPU code is kept in a
-// Metal binary archive on disk. At startup the known variants are re-created in the background from the
-// archive, so the first time an effect shows up in a session no longer stalls the frame.
+// ---- Metal 4 pipelines ----
+// Built by the Metal 4 compiler. The blend state is left unspecialized: the shaders of a variant are compiled
+// once, and the pipeline is then specialized (no shader compilation) for each pair of blend factors.
 
-static NSURL *cacheFileURL(NSString *suffix)
+M4_API static MTL4FunctionDescriptor *m4Function(NSString *name, MTLFunctionConstantValues *cv)
 {
-	NSURL *dir = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-	if (dir == nil)
+	MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
+	f.name = name;
+	f.library = g->library;
+	MTL4SpecializedFunctionDescriptor *sf = [MTL4SpecializedFunctionDescriptor new];
+	sf.functionDescriptor = f;
+	sf.constantValues = cv;
+	return sf;
+}
+
+M4_API static MTL4CompilerTaskOptions *m4CompileOptions()
+{
+	if (g->m4.archives.count == 0)
 		return nil;
+	MTL4CompilerTaskOptions *options = [MTL4CompilerTaskOptions new];
+	options.lookupArchives = g->m4.archives;
+	return options;
+}
+
+M4_API static id<MTLRenderPipelineState> m4CreatePipeline(const DrawState& s, NSError **error)
+{
+	MTLFunctionConstantValues *cv = constantValues(s);
+	MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+	d.vertexFunctionDescriptor = m4Function(vertexFunctionName(s), cv);
+	d.fragmentFunctionDescriptor = m4Function(fragmentFunctionName(s), cv);
+	d.vertexDescriptor = s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
+	d.rasterSampleCount = 1;
+	id<MTL4Compiler> compiler = (id<MTL4Compiler>)g->m4.compiler;
+	// The per-pixel depth and append pipelines write no colour, and the archiver rejects them: not archived
+	id<MTL4Compiler> plainCompiler = (id<MTL4Compiler>)g->m4.plainCompiler;
+	if (s.oitPass == 2)
+		return [plainCompiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:m4CompileOptions() error:error];
+
+	MTL4RenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+	ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	if (s.oitPass >= 0)
+	{
+		MTL4RenderPipelineColorAttachmentDescriptor *depthCopy = d.colorAttachments[1];
+		depthCopy.pixelFormat = MTLPixelFormatR32Float;
+		depthCopy.blendingState = MTL4BlendStateDisabled;
+		depthCopy.writeMask = s.depthWrite ? MTLColorWriteMaskRed : MTLColorWriteMaskNone;
+	}
+	if (s.oitPass == 0)
+	{
+		ca.blendingState = MTL4BlendStateDisabled;
+		ca.writeMask = MTLColorWriteMaskNone;
+		return [plainCompiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:m4CompileOptions() error:error];
+	}
+
+	DrawState base = s;
+	base.srcBlend = base.dstBlend = 0;
+	const uint64_t baseKey = pipelineKey(base);
+	id<MTLRenderPipelineState> unspecialized = nil;
+	if (!g->noSpecialization)
+	{
+		{
+			std::lock_guard<std::mutex> lock(g->pipelineMutex);
+			auto it = g->unspecialized.find(baseKey);
+			if (it != g->unspecialized.end())
+				unspecialized = it->second;
+		}
+		if (unspecialized == nil)
+		{
+			ca.blendingState = MTL4BlendStateUnspecialized;
+			ca.sourceRGBBlendFactor = MTLBlendFactorUnspecialized;
+			ca.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+			ca.rgbBlendOperation = MTLBlendOperationUnspecialized;
+			ca.sourceAlphaBlendFactor = MTLBlendFactorUnspecialized;
+			ca.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+			ca.alphaBlendOperation = MTLBlendOperationUnspecialized;
+			ca.writeMask = MTLColorWriteMaskUnspecialized;
+			unspecialized = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:m4CompileOptions() error:error];
+			if (unspecialized != nil)
+			{
+				std::lock_guard<std::mutex> lock(g->pipelineMutex);
+				g->unspecialized.emplace(baseKey, unspecialized);
+			}
+		}
+	}
+	ca.blendingState = MTL4BlendStateEnabled;
+	ca.sourceRGBBlendFactor = blendFactor(s.srcBlend, true);
+	ca.destinationRGBBlendFactor = blendFactor(s.dstBlend, false);
+	ca.rgbBlendOperation = MTLBlendOperationAdd;
+	ca.sourceAlphaBlendFactor = blendFactor(s.srcBlend, true);
+	ca.destinationAlphaBlendFactor = blendFactor(s.dstBlend, false);
+	ca.alphaBlendOperation = MTLBlendOperationAdd;
+	ca.writeMask = MTLColorWriteMaskAll;
+	if (unspecialized != nil)
+	{
+		id<MTLRenderPipelineState> pipeline = [compiler newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:unspecialized error:error];
+		if (pipeline != nil)
+			return pipeline;
+	}
+	if (!g->noSpecialization)
+	{
+		// Shouldn't happen: compile every blend mode separately from now on
+		WARN_LOG(RENDERER, "Metal: pipeline specialization failed, compiling each blend mode: %s",
+				error != nullptr && *error != nil ? [[*error localizedDescription] UTF8String] : "?");
+		g->noSpecialization = true;
+	}
+	return [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:m4CompileOptions() error:error];
+}
+
+// Creates the pipeline of a draw state. Classic Metal also returns its descriptor, for the binary archive.
+static id<MTLRenderPipelineState> createPipeline(const DrawState& s, NSError **error, MTLRenderPipelineDescriptor **classicDescriptor)
+{
+	if (classicDescriptor != nullptr)
+		*classicDescriptor = nil;
+	if (g->useM4)
+	{
+		id<MTLRenderPipelineState> pipeline = nil;
+		if (!g->m4CompilerFailed)
+		{
+			if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+				pipeline = m4CreatePipeline(s, error);
+			if (pipeline != nil)
+				return pipeline;
+			// Shouldn't happen: fall back to the classic compiler (its pipelines work with Metal 4 encoders too)
+			WARN_LOG(RENDERER, "Metal: Metal 4 pipeline compilation failed, using the classic compiler: %s",
+					error != nullptr && *error != nil ? [[*error localizedDescription] UTF8String] : "?");
+			g->m4CompilerFailed = true;
+		}
+		MTLRenderPipelineDescriptor *d = makePipelineDescriptor(s, error);
+		return d != nil ? [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:error] : nil;
+	}
+	MTLRenderPipelineDescriptor *d = makePipelineDescriptor(s, error);
+	if (d == nil)
+		return nil;
+	if (classicDescriptor != nullptr)
+		*classicDescriptor = d;
+	return [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:error];
+}
+
+// ---- Pipeline cache ----
+// Every pipeline variant a game needed is remembered (its key) and its compiled GPU code is kept on disk:
+// in a Metal binary archive with classic Metal, in Metal 4 archives otherwise. At startup the known variants
+// are re-created in the background from the archives, so the first time an effect shows up in a session no
+// longer stalls the frame.
+
+static NSString *cachePrefix()
+{
 	// The file names depend on the shader source so that a new build doesn't reuse stale code
 	const std::string source(kMetalShaderSource);
 	const size_t hash = std::hash<std::string>()(source) ^ ((size_t)g->perPixelLayers << 1);
-	NSString *name = [NSString stringWithFormat:@"flycast-metal-%016zx.%@", hash, suffix];
-	return [dir URLByAppendingPathComponent:name];
+	return [NSString stringWithFormat:@"flycast-metal-%016zx.", hash];
+}
+
+static NSURL *cacheDirectory() {
+	return [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+}
+
+static NSURL *cacheFileURL(NSString *suffix)
+{
+	NSURL *dir = cacheDirectory();
+	if (dir == nil)
+		return nil;
+	return [dir URLByAppendingPathComponent:[cachePrefix() stringByAppendingString:suffix]];
+}
+
+// Deletes the cache files of other builds
+static void removeStaleCacheFiles()
+{
+	NSURL *dir = cacheDirectory();
+	if (dir == nil)
+		return;
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *current = cachePrefix();
+	for (NSString *name in [fm contentsOfDirectoryAtPath:dir.path error:nil])
+		if ([name hasPrefix:@"flycast-metal-"] && ![name hasPrefix:current])
+			[fm removeItemAtURL:[dir URLByAppendingPathComponent:name] error:nil];
+}
+
+constexpr int kMaxM4Archives = 4;
+
+static NSURL *m4ArchiveURL(int index) {
+	return cacheFileURL([NSString stringWithFormat:@"m4archive%d", index]);
+}
+
+M4_API static void m4OpenArchives()
+{
+	id<MTLDevice> device = MetalContext::Instance()->getDevice();
+	NSMutableArray *archives = [NSMutableArray array];
+	g->m4.archiveURLs.clear();
+	for (int i = 0; i < kMaxM4Archives; i++)
+	{
+		NSURL *url = m4ArchiveURL(i);
+		if (url == nil || ![[NSFileManager defaultManager] fileExistsAtPath:url.path])
+			continue;
+		NSError *error = nil;
+		id<MTL4Archive> archive = [device newArchiveWithURL:url error:&error];
+		if (archive == nil)
+		{
+			WARN_LOG(RENDERER, "Metal: pipeline archive %d unreadable, deleting it: %s", i, error != nil ? [[error localizedDescription] UTF8String] : "?");
+			[[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+			continue;
+		}
+		[archives addObject:archive];
+		g->m4.archiveURLs.push_back(url);
+	}
+	g->m4.archives = archives;
+}
+
+// Saves what the Metal 4 compiler built since the last save. Each save is a new archive (every archive is
+// searched at startup); when all the slots are used, the next save replaces them with a single archive.
+M4_API static void m4SaveArchive()
+{
+	auto& m = g->m4;
+	if (!m.archiveDirty || m.archiveFailed)
+		return;
+	// Wait for the preload: the first save of a session then also covers the preloaded pipelines
+	if (g->preloadGroup != nil && dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_NOW) != 0)
+		return;
+	const bool replaceAll = m.archiveURLs.size() >= (size_t)kMaxM4Archives;
+	int index = 0;
+	if (!replaceAll)
+		while (index < kMaxM4Archives && std::find_if(m.archiveURLs.begin(), m.archiveURLs.end(),
+				[&](NSURL *u) { return [u isEqual:m4ArchiveURL(index)]; }) != m.archiveURLs.end())
+			index++;
+	NSURL *url = replaceAll ? cacheFileURL(@"m4archive-new") : m4ArchiveURL(index);
+	if (url == nil)
+		return;
+	[[NSFileManager defaultManager] removeItemAtURL:url error:nil];	// a leftover of an interrupted save
+	NSError *error = nil;
+	if (![(id<MTL4PipelineDataSetSerializer>)m.serializer serializeAsArchiveAndFlushToURL:url error:&error])
+	{
+		WARN_LOG(RENDERER, "Metal: can't save the compiled pipelines, keeping only the variant list: %s",
+				error != nil ? [[error localizedDescription] UTF8String] : "?");
+		m.archiveFailed = true;
+		return;
+	}
+	m.archiveDirty = false;
+	if (replaceAll)
+	{
+		NSFileManager *fm = [NSFileManager defaultManager];
+		for (NSURL *old : m.archiveURLs)
+			[fm removeItemAtURL:old error:nil];
+		m.archiveURLs.clear();
+		NSURL *first = m4ArchiveURL(0);
+		[fm removeItemAtURL:first error:nil];
+		if ([fm moveItemAtURL:url toURL:first error:nil])
+			m.archiveURLs.push_back(first);
+	}
+	else
+		m.archiveURLs.push_back(url);
+	DEBUG_LOG(RENDERER, "Metal: compiled pipelines saved (%d archives)", (int)m.archiveURLs.size());
 }
 
 static void openPipelineCache()
 {
+	removeStaleCacheFiles();
 	g->archiveURL = cacheFileURL(@"binarchive");
 	g->keysURL = cacheFileURL(@"keys");
 	if (g->archiveURL == nil || g->keysURL == nil)
 		return;
+	// The variant list is shared by both paths
+	NSData *data = [NSData dataWithContentsOfURL:g->keysURL];
+	if (data != nil)
+	{
+		const uint64_t *keys = (const uint64_t *)data.bytes;
+		const size_t count = data.length / sizeof(uint64_t);
+		g->savedKeys.insert(keys, keys + count);
+	}
+	if (g->useM4)
+	{
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			m4OpenArchives();
+		return;
+	}
 	id<MTLDevice> device = MetalContext::Instance()->getDevice();
 	MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
 	NSError *error = nil;
@@ -733,15 +1084,6 @@ static void openPipelineCache()
 	{
 		ad.url = nil;
 		g->archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
-		g->savedKeys.clear();
-		return;
-	}
-	NSData *data = [NSData dataWithContentsOfURL:g->keysURL];
-	if (data != nil)
-	{
-		const uint64_t *keys = (const uint64_t *)data.bytes;
-		const size_t count = data.length / sizeof(uint64_t);
-		g->savedKeys.insert(keys, keys + count);
 	}
 }
 
@@ -752,6 +1094,7 @@ static void preloadPipelines()
 		return;
 	std::vector<uint64_t> keys(g->savedKeys.begin(), g->savedKeys.end());
 	State *state = g;
+	const int archives = g->useM4 ? (int)g->m4.archiveURLs.size() : (g->archive != nil ? 1 : 0);
 	state->preloadGroup = dispatch_group_create();
 	dispatch_group_async(state->preloadGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		const auto start = std::chrono::steady_clock::now();
@@ -767,9 +1110,7 @@ static void preloadPipelines()
 			}
 			@autoreleasepool {
 				NSError *error = nil;
-				MTLRenderPipelineDescriptor *d = makePipelineDescriptor(stateFromKey(key), &error);
-				id<MTLRenderPipelineState> pipeline = d != nil
-						? [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error] : nil;
+				id<MTLRenderPipelineState> pipeline = createPipeline(stateFromKey(key), &error, nullptr);
 				if (pipeline != nil)
 				{
 					std::lock_guard<std::mutex> lock(state->pipelineMutex);
@@ -779,15 +1120,21 @@ static void preloadPipelines()
 				}
 			}
 		}
-		NOTICE_LOG(RENDERER, "Metal: pipeline cache: %d of %d pipelines preloaded in %.0f ms", created, (int)keys.size(),
-				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		NOTICE_LOG(RENDERER, "Metal: pipeline cache: %d of %d pipelines preloaded in %.0f ms (%d archive%s)", created, (int)keys.size(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+				archives, archives == 1 ? "" : "s");
 	});
 }
 
 // Writes new pipelines to disk. Called regularly from the render thread.
-// The list of variants is what the preload needs, so it's saved even if the compiled-code archive can't be.
+// The list of variants is what the preload needs, so it's saved even if the compiled code can't be.
 static void savePipelineCache()
 {
+	if (g->useM4)
+	{
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			m4SaveArchive();
+	}
 	if (g->newKeys.empty() || g->keysURL == nil)
 		return;
 	if (g->archive != nil && g->archiveDirty && g->archiveURL != nil)
@@ -821,10 +1168,8 @@ id<MTLRenderPipelineState> getPipeline(const DrawState& s)
 	}
 	const auto start = std::chrono::steady_clock::now();
 	NSError *error = nil;
-	MTLRenderPipelineDescriptor *d = makePipelineDescriptor(s, &error);
-	id<MTLRenderPipelineState> pipeline = nil;
-	if (d != nil)
-		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	MTLRenderPipelineDescriptor *d = nil;
+	id<MTLRenderPipelineState> pipeline = createPipeline(s, &error, &d);
 	if (pipeline == nil)
 		ERROR_LOG(RENDERER, "Metal: pipeline creation failed (key %llx): %s", (unsigned long long)key,
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
@@ -833,11 +1178,16 @@ id<MTLRenderPipelineState> getPipeline(const DrawState& s)
 		g->newKeys.push_back(key);
 		// Keep the compiled code for the next sessions. Not for the per-pixel depth and append pipelines:
 		// they write no colour and the Metal archiver rejects them ("expecting 'fragment' stage").
-		if (g->archive != nil && s.oitPass != 0 && s.oitPass != 2)
+		if (s.oitPass != 0 && s.oitPass != 2)
 		{
-			NSError *archiveError = nil;
-			if ([g->archive addRenderPipelineFunctionsWithDescriptor:d error:&archiveError])
-				g->archiveDirty = true;
+			if (g->useM4)
+				g->m4.archiveDirty = true;
+			else if (g->archive != nil && d != nil)
+			{
+				NSError *archiveError = nil;
+				if ([g->archive addRenderPipelineFunctionsWithDescriptor:d error:&archiveError])
+					g->archiveDirty = true;
+			}
 		}
 	}
 	g->compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -1106,6 +1456,62 @@ bool initModVols()
 	return g->modVolPipeline != nil && g->modVolFinalPipeline != nil;
 }
 
+// ---- Texture heaps ----
+// Game textures are sub-allocated from a few large heaps: cheaper than one allocation per texture, and
+// with Metal 4 only the heaps go in the residency set, not every texture the texture cache creates.
+constexpr NSUInteger kHeapSize = 32 * 1024 * 1024;
+
+static id<MTLTexture> heapTexture(MTLTextureDescriptor *td)
+{
+	if (g->heapsUnsupported)
+		return nil;
+	id<MTLDevice> device = MetalContext::Instance()->getDevice();
+	td.storageMode = MTLStorageModeShared;	// filled by the CPU (replaceRegion)
+	const MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:td];
+	if (sa.size > kHeapSize / 4)
+		return nil;		// large textures get their own allocation
+	for (id<MTLHeap> heap : g->heaps)
+		if ([heap maxAvailableSizeWithAlignment:sa.align] >= sa.size)
+		{
+			id<MTLTexture> texture = [heap newTextureWithDescriptor:td];
+			if (texture != nil)
+				return texture;
+		}
+	MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+	hd.size = kHeapSize;
+	hd.storageMode = MTLStorageModeShared;
+	hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+	// heap resources aren't tracked by default: classic Metal needs it (mipmaps are generated by the GPU)
+	hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+	hd.type = MTLHeapTypeAutomatic;
+	id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+	if (heap == nil)
+	{
+		WARN_LOG(RENDERER, "Metal: texture heaps unavailable, allocating textures individually");
+		g->heapsUnsupported = true;
+		return nil;
+	}
+	heap.label = @"flycast textures";
+	track(heap);
+	g->heaps.push_back(heap);
+	return [heap newTextureWithDescriptor:td];
+}
+
+// Releases the heaps left empty, keeping one
+static void trimHeaps()
+{
+	size_t kept = 0;
+	for (size_t i = 0; i < g->heaps.size(); i++)
+	{
+		id<MTLHeap> heap = g->heaps[i];
+		if (heap.usedSize == 0 && g->heaps.size() - (i - kept) > 1)
+			retire(heap);
+		else
+			g->heaps[kept++] = heap;
+	}
+	g->heaps.resize(kept);
+}
+
 }	// namespace
 
 bool init(int perPixelLayers, int64_t pixelBufferBytes)
@@ -1117,7 +1523,8 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	g = new State();
 	if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
 		g->useM4 = m4Init(ctx->getDevice());
-	NOTICE_LOG(RENDERER, "Metal: game rendering uses %s", g->useM4 ? "the Metal 4 API" : "classic Metal");
+	NOTICE_LOG(RENDERER, "Metal: game rendering uses %s%s", g->useM4 ? "the Metal 4 API" : "classic Metal",
+			g->useM4 ? (g->m4Present ? ", screen and menu too" : ", screen and menu on classic Metal") : "");
 
 	NSError *error = nil;
 	MTLCompileOptions *options = [MTLCompileOptions new];
@@ -1207,11 +1614,15 @@ Handle createTexture(int width, int height, int mipLevels, TexFormat format)
 	td.usage = MTLTextureUsageShaderRead;
 	if (mipLevels > 1)
 		td.usage |= MTLTextureUsageRenderTarget;	// needed by generateMipmaps
-	id<MTLTexture> texture = [ctx->getDevice() newTextureWithDescriptor:td];
+	id<MTLTexture> texture = heapTexture(td);
 	if (texture == nil)
-		return nullptr;
+	{
+		texture = [ctx->getDevice() newTextureWithDescriptor:td];
+		if (texture == nil)
+			return nullptr;
+		track(texture);
+	}
 	g->textureUploads++;
-	track(texture);
 	return (Handle)CFBridgingRetain(texture);
 }
 
@@ -1257,7 +1668,9 @@ void releaseHandle(Handle handle)
 	if (handle == nullptr)
 		return;
 	id object = CFBridgingRelease(handle);
-	retire(object);
+	// a heap texture isn't in the residency set itself: its heap is
+	const bool inHeap = [object conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)object).heap != nil;
+	retire(object, !inHeap);
 	object = nil;
 }
 
@@ -1319,40 +1732,93 @@ bool beginTextureFrame(Handle target, int width, int height)
 	return beginFrameInto((__bridge id<MTLTexture>)target, g->rttDepth, width, height, true);
 }
 
-bool readRenderTexture(Handle handle, int width, int height, void *dst)
+namespace {
+struct PendingReadback
+{
+	id<MTLBuffer> buffer;
+	id<MTLCommandBuffer> commandBuffer;	// classic Metal
+	uint64_t serial = 0;				// Metal 4 submission
+	size_t size = 0;
+	bool m4 = false;
+};
+}
+
+Readback beginReadback(Handle handle, int width, int height)
 {
 	MetalContext *ctx = MetalContext::Instance();
-	if (g == nullptr || ctx == nullptr || dst == nullptr)
-		return false;
+	if (g == nullptr || ctx == nullptr)
+		return nullptr;
 	endGameFrame();
+	// The screen pass can't be submitted before the drawable is presented (never happens: readbacks are game work)
+	if (g->screenRecording)
+		return nullptr;
 	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle : g->gameColor;
 	if (texture == nil || width < 1 || height < 1 || width > (int)texture.width || height > (int)texture.height)
-		return false;
+		return nullptr;
 	const NSUInteger bytesPerRow = (NSUInteger)width * 4;
 	id<MTLBuffer> buffer = [ctx->getDevice() newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared];
 	if (buffer == nil)
-		return false;
+		return nullptr;
+	PendingReadback *readback = new PendingReadback();
+	readback->buffer = buffer;
+	readback->size = bytesPerRow * height;
 	if (g->useM4)
 	{
 		track(buffer);
 		if (!beginCommandBuffer())
-			return false;
-		encodeTextureToBuffer(texture, width, height, buffer);
-		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *)) {
-			m4Submit();
-			m4WaitFor(g->m4.serial);
+		{
+			retire(buffer);
+			delete readback;
+			return nullptr;
 		}
-		memcpy(dst, buffer.contents, bytesPerRow * height);
-		retire(buffer);
-		return true;
+		encodeTextureToBuffer(texture, width, height, buffer);
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			m4Submit();
+		readback->serial = g->m4.serial;
+		readback->m4 = true;
+		return readback;
 	}
 	g->commandBuffer = [ctx->getQueue() commandBuffer];
 	encodeTextureToBuffer(texture, width, height, buffer);
 	[g->commandBuffer commit];
-	[g->commandBuffer waitUntilCompleted];
+	readback->commandBuffer = g->commandBuffer;
 	g->commandBuffer = nil;
-	memcpy(dst, buffer.contents, bytesPerRow * height);
-	return true;
+	return readback;
+}
+
+bool finishReadback(Readback handle, void *dst)
+{
+	PendingReadback *readback = (PendingReadback *)handle;
+	if (readback == nullptr)
+		return false;
+	bool ok = true;
+	if (readback->m4)
+	{
+		if (g == nullptr || !g->useM4)
+			ok = false;
+		else if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+		{
+			m4WaitFor(readback->serial);
+			ok = g->m4.event.signaledValue >= readback->serial;
+		}
+		if (g != nullptr)
+			retire(readback->buffer);
+	}
+	else
+	{
+		[readback->commandBuffer waitUntilCompleted];
+		ok = readback->commandBuffer.status == MTLCommandBufferStatusCompleted;
+	}
+	if (ok && dst != nullptr)
+		memcpy(dst, readback->buffer.contents, readback->size);
+	delete readback;
+	return ok;
+}
+
+bool readRenderTexture(Handle handle, int width, int height, void *dst)
+{
+	Readback readback = beginReadback(handle, width, height);
+	return readback != nullptr && finishReadback(readback, dst);
 }
 
 static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width, int height, bool clear)
@@ -1401,7 +1867,8 @@ void endGameFrame()
 		return;
 	if (encActive())
 		enc_end();
-	if (commandBufferActive()) {
+	// a screen pass being recorded is submitted when the drawable is presented
+	if (commandBufferActive() && !g->screenRecording) {
 		if (g->useM4)
 		{
 			if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
@@ -1440,6 +1907,7 @@ void endGameFrame()
 					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight);
 			g->compileMs = 0;
 			savePipelineCache();
+			trimHeaps();
 			g->rttPasses = 0;
 			g->frames = g->draws = g->textureUploads = g->mipmapTextures = g->newPipelines = 0;
 			g->encodeMs = g->processMs = g->presentMs = 0;
@@ -1607,11 +2075,56 @@ void drawIndexed(uint32_t firstIndex, uint32_t indexCount)
 	enc_drawIndexed(g->triangleList ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip, indexCount, g->indexBuffer, g->indexOffset + (NSUInteger)firstIndex * 4);
 }
 
+bool screenUsesMetal4() {
+	return g != nullptr && g->useM4 && g->m4Present;
+}
+
+// Starts (or continues) the drawable's render pass on the Metal 4 queue
+M4_API static bool m4BeginScreen()
+{
+	MetalContext *ctx = MetalContext::Instance();
+	// the game frame is submitted first: it doesn't have to wait for a drawable
+	endGameFrame();
+	if (g->screen4 != nil)
+		return true;
+	if (!ctx->beginFrame())
+		return false;
+	id<CAMetalDrawable> drawable = ctx->getDrawable();
+	if (!g->m4.recording && !beginCommandBuffer())
+		return false;
+	g->screenRecording = true;
+	MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+	rp.colorAttachments[0].texture = drawable.texture;
+	rp.colorAttachments[0].loadAction = g->screenStarted ? MTLLoadActionLoad : MTLLoadActionClear;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTL4RenderCommandEncoder> enc = [(id<MTL4CommandBuffer>)g->m4.commandBuffer renderCommandEncoderWithDescriptor:rp];
+	if (enc == nil)
+		return false;
+	// the game target was written by earlier submissions
+	[enc barrierAfterQueueStages:kAllGraphicsStages beforeStages:(MTLStageVertex | MTLStageFragment)
+			visibilityOptions:MTL4VisibilityOptionDevice];
+	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.vertexTable atStages:MTLRenderStageVertex];
+	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.fragmentTable atStages:MTLRenderStageFragment];
+	MTLViewport viewport = { 0.0, 0.0, (double)drawable.texture.width, (double)drawable.texture.height, 0.0, 1.0 };
+	[enc setViewport:viewport];
+	g->screen4 = enc;
+	g->screenStarted = true;
+	return true;
+}
+
 bool beginScreenPass()
 {
 	MetalContext *ctx = MetalContext::Instance();
 	if (g == nullptr || ctx == nullptr)
 		return false;
+	if (screenUsesMetal4())
+	{
+		bool ok = false;
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			ok = m4BeginScreen();
+		return ok;
+	}
 	// make sure the offscreen frame is submitted before the drawable's command buffer
 	endGameFrame();
 	return ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1)) != nil;
@@ -1704,6 +2217,48 @@ void drawModVolFinal(float shadowAlpha)
 	enc_drawIndexed(MTLPrimitiveTypeTriangleStrip, 4, g->indexBuffer, g->indexOffset);
 }
 
+// Scissor of a viewport, clipped to the drawable. false if nothing is visible.
+static bool screenScissor(int viewX, int viewY, int viewWidth, int viewHeight, MTLScissorRect& rect)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	int sx = viewX < 0 ? 0 : viewX;
+	int sy = viewY < 0 ? 0 : viewY;
+	int sw = viewWidth - (sx - viewX);
+	int sh = viewHeight - (sy - viewY);
+	if (sx + sw > ctx->getWidth()) sw = ctx->getWidth() - sx;
+	if (sy + sh > ctx->getHeight()) sh = ctx->getHeight() - sy;
+	if (sw <= 0 || sh <= 0)
+		return false;
+	rect = (MTLScissorRect){ (NSUInteger)sx, (NSUInteger)sy, (NSUInteger)sw, (NSUInteger)sh };
+	return true;
+}
+
+M4_API static bool m4PresentTexture(id<MTLTexture> texture, int viewX, int viewY, int viewWidth, int viewHeight,
+		const float *quad, bool rotate, bool nearest, bool ignoreAlpha)
+{
+	if (!m4BeginScreen())
+		return false;
+	MetalContext *ctx = MetalContext::Instance();
+	id<MTLRenderPipelineState> pipeline = getQuadPipeline(rotate, ignoreAlpha, ctx->getColorFormat());
+	MTLScissorRect scissor;
+	if (pipeline == nil || !screenScissor(viewX, viewY, viewWidth, viewHeight, scissor))
+		return false;
+	id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)g->screen4;
+	[enc setRenderPipelineState:pipeline];
+	MTLViewport viewport = { (double)viewX, (double)viewY, (double)viewWidth, (double)viewHeight, 0.0, 1.0 };
+	[enc setViewport:viewport];
+	[enc setScissorRect:scissor];
+	[enc setCullMode:MTLCullModeNone];
+	m4SetBytes(VT4, quad, 20 * sizeof(float), 0);
+	SamplerDesc sd;
+	sd.linear = !nearest;
+	sd.clampU = sd.clampV = true;
+	[FT4 setTexture:texture.gpuResourceID atIndex:0];
+	[FT4 setSamplerState:getSampler(sd).gpuResourceID atIndex:0];
+	[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	return true;
+}
+
 bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int viewHeight,
 		const float *quad, bool rotate, bool nearest, bool ignoreAlpha)
 {
@@ -1713,6 +2268,13 @@ bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int view
 	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle : g->gameColor;
 	if (texture == nil || viewWidth <= 0 || viewHeight <= 0)
 		return false;
+	if (screenUsesMetal4())
+	{
+		bool ok = false;
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			ok = m4PresentTexture(texture, viewX, viewY, viewWidth, viewHeight, quad, rotate, nearest, ignoreAlpha);
+		return ok;
+	}
 	// make sure the offscreen frame is submitted before the drawable's command buffer
 	endGameFrame();
 	id<MTLRenderCommandEncoder> encoder = ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1));
@@ -1742,6 +2304,228 @@ bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int view
 	[encoder setFragmentSamplerState:getSampler(sd) atIndex:0];
 	[encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 	return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ImGui on the Metal 4 queue. The ImGui Metal backend stays the registered backend (it creates and
+// updates the font textures); only the drawing is done here, with the same shaders.
+// ---------------------------------------------------------------------------------------------
+
+static const char *kImGuiShaderSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms { float4x4 projectionMatrix; };
+struct VertexIn {
+	float2 position  [[attribute(0)]];
+	float2 texCoords [[attribute(1)]];
+	uchar4 color     [[attribute(2)]];
+};
+struct VertexOut {
+	float4 position [[position]];
+	float2 texCoords;
+	float4 color;
+};
+vertex VertexOut imguiVertex(VertexIn in [[stage_in]], constant Uniforms &uniforms [[buffer(1)]]) {
+	VertexOut out;
+	out.position = uniforms.projectionMatrix * float4(in.position, 0, 1);
+	out.texCoords = in.texCoords;
+	out.color = float4(in.color) / float4(255.0);
+	return out;
+}
+fragment half4 imguiFragment(VertexOut in [[stage_in]], texture2d<half, access::sample> texture [[texture(0)]]) {
+	constexpr sampler linearSampler(coord::normalized, min_filter::linear, mag_filter::linear, mip_filter::linear);
+	return half4(in.color) * texture.sample(linearSampler, in.texCoords);
+}
+)";
+
+static id<MTLRenderPipelineState> getImGuiPipeline()
+{
+	if (g->imguiPipeline != nil)
+		return g->imguiPipeline;
+	MetalContext *ctx = MetalContext::Instance();
+	id<MTLDevice> device = ctx->getDevice();
+	NSError *error = nil;
+	id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kImGuiShaderSource] options:nil error:&error];
+	if (library == nil)
+	{
+		ERROR_LOG(RENDERER, "Metal: ImGui shaders failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return nil;
+	}
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].offset = offsetof(ImDrawVert, pos);
+	vd.attributes[0].format = MTLVertexFormatFloat2;
+	vd.attributes[0].bufferIndex = 0;
+	vd.attributes[1].offset = offsetof(ImDrawVert, uv);
+	vd.attributes[1].format = MTLVertexFormatFloat2;
+	vd.attributes[1].bufferIndex = 0;
+	vd.attributes[2].offset = offsetof(ImDrawVert, col);
+	vd.attributes[2].format = MTLVertexFormatUChar4;
+	vd.attributes[2].bufferIndex = 0;
+	vd.layouts[0].stepRate = 1;
+	vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+	vd.layouts[0].stride = sizeof(ImDrawVert);
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [library newFunctionWithName:@"imguiVertex"];
+	d.fragmentFunction = [library newFunctionWithName:@"imguiFragment"];
+	d.vertexDescriptor = vd;
+	MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+	ca.pixelFormat = ctx->getColorFormat();
+	ca.blendingEnabled = YES;
+	ca.rgbBlendOperation = MTLBlendOperationAdd;
+	ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+	ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	ca.alphaBlendOperation = MTLBlendOperationAdd;
+	ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+	ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	g->imguiPipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+	if (g->imguiPipeline == nil)
+		ERROR_LOG(RENDERER, "Metal: ImGui pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+	return g->imguiPipeline;
+}
+
+M4_API static void m4SetupImGuiState(ImDrawData *drawData, id<MTLRenderPipelineState> pipeline, int fbWidth, int fbHeight)
+{
+	id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)g->screen4;
+	[enc setRenderPipelineState:pipeline];
+	[enc setCullMode:MTLCullModeNone];
+	MTLViewport viewport = { 0.0, 0.0, (double)fbWidth, (double)fbHeight, 0.0, 1.0 };
+	[enc setViewport:viewport];
+	const float L = drawData->DisplayPos.x;
+	const float R = drawData->DisplayPos.x + drawData->DisplaySize.x;
+	const float T = drawData->DisplayPos.y;
+	const float B = drawData->DisplayPos.y + drawData->DisplaySize.y;
+	const float projection[4][4] = {
+		{ 2.0f / (R - L), 0.0f, 0.0f, 0.0f },
+		{ 0.0f, 2.0f / (T - B), 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 1.0f, 0.0f },
+		{ (R + L) / (L - R), (T + B) / (B - T), 0.0f, 1.0f },
+	};
+	m4SetBytes(VT4, projection, sizeof(projection), 1);
+}
+
+M4_API static bool m4DrawImGui(ImDrawData *drawData, bool drawLast)
+{
+	if (!m4BeginScreen())
+		return false;
+	if (drawLast)
+	{
+		drawLastFrame();
+		if (!m4BeginScreen())	// drawing the last frame may have closed the screen encoder
+			return false;
+	}
+	const int fbWidth = (int)(drawData->DisplaySize.x * drawData->FramebufferScale.x);
+	const int fbHeight = (int)(drawData->DisplaySize.y * drawData->FramebufferScale.y);
+	if (fbWidth <= 0 || fbHeight <= 0)
+		return true;
+	// Texture requests (font atlas), handled by the ImGui Metal backend. It releases a destroyed
+	// texture right away: keep it alive until the GPU is done with it.
+	if (drawData->Textures != nullptr)
+		for (ImTextureData *tex : *drawData->Textures)
+			if (tex->Status != ImTextureStatus_OK)
+			{
+				if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames > 0 && tex->TexID != ImTextureID_Invalid)
+					retire((__bridge id<MTLTexture>)(void *)(intptr_t)tex->TexID);
+				ImGui_ImplMetal_UpdateTexture(tex);
+			}
+	if (drawData->CmdLists.Size == 0)
+		return true;
+	id<MTLRenderPipelineState> pipeline = getImGuiPipeline();
+	if (pipeline == nil)
+		return false;
+	const size_t vertexBytes = (size_t)drawData->TotalVtxCount * sizeof(ImDrawVert);
+	const size_t indexBytes = (size_t)drawData->TotalIdxCount * sizeof(ImDrawIdx);
+	if (vertexBytes == 0 || indexBytes == 0)
+		return true;
+	id<MTLBuffer> vertexBuffer = nil;
+	id<MTLBuffer> indexBuffer = nil;
+	NSUInteger vertexBase = 0;
+	NSUInteger indexBase = 0;
+	uint8_t *vertices = (uint8_t *)ringAlloc(vertexBytes, vertexBuffer, vertexBase);
+	if (vertices == nullptr)
+		return false;
+	// (if this allocation replaces the ring, the old one stays alive and resident until this submission is done)
+	uint8_t *indices = (uint8_t *)ringAlloc(indexBytes, indexBuffer, indexBase);
+	if (indices == nullptr)
+		return false;
+	m4SetupImGuiState(drawData, pipeline, fbWidth, fbHeight);
+	id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)g->screen4;
+	id<MTLResidencySet> residency = (id<MTLResidencySet>)g->m4.residency;
+	const ImVec2 clipOff = drawData->DisplayPos;
+	const ImVec2 clipScale = drawData->FramebufferScale;
+	const MTLIndexType indexType = sizeof(ImDrawIdx) == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+	size_t vertexOffset = 0;
+	size_t indexOffset = 0;
+	for (const ImDrawList *list : drawData->CmdLists)
+	{
+		memcpy(vertices + vertexOffset, list->VtxBuffer.Data, (size_t)list->VtxBuffer.Size * sizeof(ImDrawVert));
+		memcpy(indices + indexOffset, list->IdxBuffer.Data, (size_t)list->IdxBuffer.Size * sizeof(ImDrawIdx));
+		for (int i = 0; i < list->CmdBuffer.Size; i++)
+		{
+			const ImDrawCmd *cmd = &list->CmdBuffer[i];
+			if (cmd->UserCallback != nullptr)
+			{
+				if (cmd->UserCallback == ImDrawCallback_ResetRenderState)
+					m4SetupImGuiState(drawData, pipeline, fbWidth, fbHeight);
+				else
+					cmd->UserCallback(list, cmd);
+				continue;
+			}
+			ImVec2 clipMin((cmd->ClipRect.x - clipOff.x) * clipScale.x, (cmd->ClipRect.y - clipOff.y) * clipScale.y);
+			ImVec2 clipMax((cmd->ClipRect.z - clipOff.x) * clipScale.x, (cmd->ClipRect.w - clipOff.y) * clipScale.y);
+			clipMin.x = std::max(clipMin.x, 0.f);
+			clipMin.y = std::max(clipMin.y, 0.f);
+			clipMax.x = std::min(clipMax.x, (float)fbWidth);
+			clipMax.y = std::min(clipMax.y, (float)fbHeight);
+			if (clipMax.x <= clipMin.x || clipMax.y <= clipMin.y || cmd->ElemCount == 0)
+				continue;
+			[enc setScissorRect:(MTLScissorRect){ (NSUInteger)clipMin.x, (NSUInteger)clipMin.y,
+					(NSUInteger)(clipMax.x - clipMin.x), (NSUInteger)(clipMax.y - clipMin.y) }];
+			if (ImTextureID texId = cmd->GetTexID())
+			{
+				id<MTLTexture> texture = (__bridge id<MTLTexture>)(void *)(intptr_t)texId;
+				// ImGui textures are created outside the RHI: make them resident when first used
+				if (texture.heap == nil && ![residency containsAllocation:texture])
+					track(texture);
+				[FT4 setTexture:texture.gpuResourceID atIndex:0];
+			}
+			[VT4 setAddress:vertexBuffer.gpuAddress + vertexBase + vertexOffset + cmd->VtxOffset * sizeof(ImDrawVert) atIndex:0];
+			[enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:cmd->ElemCount indexType:indexType
+					indexBuffer:indexBuffer.gpuAddress + indexBase + indexOffset + cmd->IdxOffset * sizeof(ImDrawIdx)
+					indexBufferLength:cmd->ElemCount * sizeof(ImDrawIdx)];
+		}
+		vertexOffset += (size_t)list->VtxBuffer.Size * sizeof(ImDrawVert);
+		indexOffset += (size_t)list->IdxBuffer.Size * sizeof(ImDrawIdx);
+	}
+	return true;
+}
+
+bool drawImGui(ImDrawData *drawData, bool drawLast)
+{
+	if (!screenUsesMetal4() || drawData == nullptr)
+		return false;
+	bool ok = false;
+	if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+		ok = m4DrawImGui(drawData, drawLast);
+	return ok;
+}
+
+bool presentDrawable(void *drawablePtr)
+{
+	if (!screenUsesMetal4() || drawablePtr == nullptr)
+		return false;
+	if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+	{
+		id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawablePtr;
+		// nothing drawn this frame: still clear the drawable (presenting it untouched would show garbage)
+		if (!g->screenRecording && !m4BeginScreen())
+			return false;
+		m4EndScreenEncoder();
+		m4Submit(drawable);
+		g->screenRecording = false;
+		g->screenStarted = false;
+		return true;
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 */
 #include "metal_context.h"
 #include "metal_driver.h"
+#include "metal_rhi.h"
 #include "cfg/option.h"
 #include "ui/gui.h"
 #include "ui/imgui_driver.h"
@@ -106,7 +107,7 @@ void MetalContext::resize() {
 
 bool MetalContext::beginFrame()
 {
-	if (commandBuffer != nil)
+	if (drawable != nil)
 		return true;
 	updateSize();
 	@autoreleasepool {
@@ -125,10 +126,14 @@ bool MetalContext::beginFrame()
 			}
 			return false;
 		}
-		commandBuffer = [queue commandBuffer];
-		if (commandBuffer == nil) {
-			drawable = nil;
-			return false;
+		// With the Metal 4 queue, the screen is rendered there and the classic queue isn't used
+		if (!metal::screenUsesMetal4())
+		{
+			commandBuffer = [queue commandBuffer];
+			if (commandBuffer == nil) {
+				drawable = nil;
+				return false;
+			}
 		}
 		passDescriptor.colorAttachments[0].texture = drawable.texture;
 		waitedGameValue = 0;
@@ -149,6 +154,13 @@ id<MTLRenderCommandEncoder> MetalContext::beginRenderPass(MTLClearColor clearCol
 		return encoder;
 	if (!beginFrame())
 		return nil;
+	if (commandBuffer == nil)
+	{
+		// the frame started in Metal 4 mode, which has ended since
+		commandBuffer = [queue commandBuffer];
+		if (commandBuffer == nil)
+			return nil;
+	}
 	passDescriptor.colorAttachments[0].clearColor = clearColor;
 	// Wait for the latest Metal 4 game frame (set after this command buffer may have been created)
 	if (gameEvent != nil && gameValue > waitedGameValue) {
@@ -169,14 +181,25 @@ void MetalContext::endRenderPass()
 
 void MetalContext::present()
 {
-	if (commandBuffer == nil)
+	if (drawable == nil)
 		return;
-	endRenderPass();
-	[commandBuffer presentDrawable:drawable];
-	if (presentEvent != nil)
-		[commandBuffer encodeSignalEvent:presentEvent value:++presentValue];
-	[commandBuffer commit];
-	commandBuffer = nil;
+	if (commandBuffer == nil && metal::presentDrawable((__bridge void *)drawable))
+	{
+		// rendered and presented by the Metal 4 queue
+	}
+	else
+	{
+		if (commandBuffer == nil)
+			commandBuffer = [queue commandBuffer];
+		if (commandBuffer == nil)
+			return;
+		endRenderPass();
+		[commandBuffer presentDrawable:drawable];
+		if (presentEvent != nil)
+			[commandBuffer encodeSignalEvent:presentEvent value:++presentValue];
+		[commandBuffer commit];
+		commandBuffer = nil;
+	}
 	drawable = nil;
 	// don't keep the drawable's texture alive until the next frame: it holds the drawable back from the pool
 	passDescriptor.colorAttachments[0].texture = nil;

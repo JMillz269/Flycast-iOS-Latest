@@ -22,8 +22,9 @@ MetalDriver::~MetalDriver()
 
 void MetalDriver::releaseTextures()
 {
+	// released once the GPU is done with them (Metal 4 command buffers don't retain)
 	for (auto& [name, id] : textures)
-		CFBridgingRelease((const void *)(uintptr_t)id);
+		metal::releaseHandle((metal::Handle)(uintptr_t)id);
 	textures.clear();
 }
 
@@ -47,6 +48,11 @@ void MetalDriver::renderDrawData(ImDrawData *drawData, bool gui_open)
 	MetalContext *ctx = MetalContext::Instance();
 	if (!frameReady || !ctx->isFrameActive())
 		return;
+	if (metal::screenUsesMetal4())
+	{
+		metal::drawImGui(drawData, gui_open);
+		return;
+	}
 	id<MTLRenderCommandEncoder> encoder = ctx->beginRenderPass();
 	if (encoder == nil)
 		return;
@@ -98,8 +104,8 @@ void MetalDriver::deleteTexture(const std::string& name)
 	auto it = textures.find(name);
 	if (it != textures.end())
 	{
-		// command buffers in flight retain the textures they use
-		CFBridgingRelease((const void *)(uintptr_t)it->second);
+		// released once the GPU is done with it
+		metal::releaseHandle((metal::Handle)(uintptr_t)it->second);
 		textures.erase(it);
 	}
 }

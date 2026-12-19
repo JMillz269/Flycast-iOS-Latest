@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 
+struct ImDrawData;
+
 namespace metal
 {
 typedef void *Handle;	// retained Metal object (MTLTexture), null if invalid
@@ -117,6 +119,11 @@ bool beginTextureFrame(Handle target, int width, int height);	// always clears; 
 // Copies the top-left width x height pixels of a render texture (or of the game render target if null)
 // to CPU memory (RGBA8, tightly packed). Waits for the GPU.
 bool readRenderTexture(Handle texture, int width, int height, void *dst);
+// Same copy without waiting: beginReadback queues it on the GPU and returns at once, finishReadback
+// (later, when the pixels are needed) waits for it if it isn't done yet, copies the pixels and frees it.
+typedef void *Readback;
+Readback beginReadback(Handle texture, int width, int height);
+bool finishReadback(Readback readback, void *dst);
 bool hasGameTarget();
 
 void uploadGeometry(const void *vertices, size_t vertexBytes, const void *indices, size_t indexBytes);
@@ -166,4 +173,12 @@ bool beginScreenPass();
 // ImGui driver draws in the same pass. quad = 4 vertices x (x, y, z, u, v) in Vulkan-style NDC (y down).
 bool presentTexture(Handle texture, int viewX, int viewY, int viewWidth, int viewHeight,
 		const float *quad, bool rotate, bool nearest, bool ignoreAlpha);
+
+// ---- Screen on the Metal 4 queue ----
+// true when the drawable is rendered and presented through the Metal 4 queue (the classic queue is then unused)
+bool screenUsesMetal4();
+// Metal 4 only: draws the ImGui draw data into the drawable (after the last frame if drawLastFrame)
+bool drawImGui(ImDrawData *drawData, bool drawLastFrame);
+// Metal 4 only: submits the screen pass and presents the drawable (id<CAMetalDrawable>). false if not in Metal 4 mode.
+bool presentDrawable(void *drawable);
 }

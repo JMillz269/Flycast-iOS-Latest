@@ -771,6 +771,8 @@ static MTLVertexDescriptor *vertexDescriptorFor(const DrawState& s) {
 	return s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
 }
 static NSString *fragmentFunctionName(const DrawState& s) {
+	if (s.oitPass == 0 && !s.alphaTest)
+		return @"oitDepthFragment";
 	return s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
 }
 
@@ -2223,7 +2225,18 @@ void setState(const DrawState& state)
 {
 	if (!gameFrameActive())
 		return;
-	id<MTLRenderPipelineState> pipeline = getPipeline(state);
+	// The depth pass of the polygons without alpha test only computes the depth: one pipeline for all their
+	// shading variants (what still matters: the vertex layout and transform, and the tile clipping)
+	DrawState pipelineState = state;
+	if (state.oitPass == 0 && !state.alphaTest)
+	{
+		pipelineState = DrawState();
+		pipelineState.oitPass = 0;
+		pipelineState.insideClip = state.insideClip;
+		pipelineState.area1 = state.area1;
+		pipelineState.naomi2 = state.naomi2;
+	}
+	id<MTLRenderPipelineState> pipeline = getPipeline(pipelineState);
 	g->statePipelineOk = pipeline != nil;
 	if (pipeline == nil)
 		return;

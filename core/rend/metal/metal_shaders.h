@@ -297,6 +297,24 @@ fragment OitOpaqueOut oitOpaqueFragment(VtxOut in [[stage_in]], SHADE_ARGS)
 	return out;
 }
 
+// Depth pass of the polygons without alpha test: only the depth (and the tile clipping), no shading
+struct OitDepthOut
+{
+	float depth [[depth(any)]];
+};
+
+fragment OitDepthOut oitDepthFragment(VtxOut in [[stage_in]], constant PolyConsts& pc [[buffer(1)]])
+{
+	if (kInsideClip) {
+		if (in.position.x >= pc.clipTest.x && in.position.x <= pc.clipTest.z
+				&& in.position.y >= pc.clipTest.y && in.position.y <= pc.clipTest.w)
+			discard_fragment();
+	}
+	OitDepthOut out;
+	out.depth = depthFromW(in.uv.z);
+	return out;
+}
+
 struct Pixel
 {
 	uint color;

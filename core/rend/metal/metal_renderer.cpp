@@ -201,6 +201,7 @@ struct PolyVariant
 	bool area1 = false;		// two-volume polygon, inside a modifier volume: second parameters
 	bool shadowed = false;	// inside a modifier volume: darken
 	int stencilTest = 0;	// 3 = only pixels inside a volume, 4 = only outside
+	bool afterPrepass = false;	// colour pass over the depth written by the depth pass
 };
 
 class MetalDrawer
@@ -521,7 +522,7 @@ private:
 				st.depthWrite = true;
 			else
 				st.depthWrite = !poly.isp.ZWriteDis;
-			if (v.oitPass == 1 && listType != ListType_Translucent)
+			if (v.oitPass == 1 && listType != ListType_Translucent && v.afterPrepass)
 			{
 				// The colour pass draws again over the depth of the depth pass: equal depths must pass
 				if (st.depthFunc == 4)		// greater
@@ -576,7 +577,8 @@ private:
 
 	// ---- per-pixel mode ----
 
-	void drawOitList(u32 listType, bool sortTriangles, int pass, const std::vector<PolyParam>& polys, u32 first, u32 last)
+	void drawOitList(u32 listType, bool sortTriangles, int pass, const std::vector<PolyParam>& polys, u32 first, u32 last,
+			bool afterPrepass = false)
 	{
 		if (first == last)
 			return;
@@ -588,6 +590,7 @@ private:
 			if (pass == 0 && listType == ListType_Translucent && pp->isp.ZWriteDis)
 				continue;	// translucent depth-only pass: nothing to write
 			PolyVariant v;
+			v.afterPrepass = afterPrepass;
 			v.oitPass = pass;
 			if (pass == 1 && listType != ListType_Translucent && pp->pcw.Shadow != 0 && modVolsInPass)
 			{
@@ -704,14 +707,20 @@ private:
 				metal::oitBeginGeometryPass();
 			modVolsInPass = false;
 
-			// Depth and stencil
-			drawOitList(ListType_Opaque, false, 0, ctx->global_param_op, previous.op_count, current.op_count);
-			drawOitList(ListType_Punch_Through, false, 0, ctx->global_param_pt, previous.pt_count, current.pt_count);
-			drawOitModVols<false>(ctx->global_param_mvo, previous.mvo_count, current.mvo_count - previous.mvo_count);
+			// Depth and stencil. Only needed for the opaque modifier volumes, which must be built against the
+			// finished depth before the colour is drawn: without any, the opaque and punch-through polygons are
+			// drawn once, as by the normal renderer.
+			const bool opaqueModVols = config::ModifierVolumes && !ctx->modtrig.empty() && current.mvo_count > previous.mvo_count;
+			if (opaqueModVols)
+			{
+				drawOitList(ListType_Opaque, false, 0, ctx->global_param_op, previous.op_count, current.op_count);
+				drawOitList(ListType_Punch_Through, false, 0, ctx->global_param_pt, previous.pt_count, current.pt_count);
+				drawOitModVols<false>(ctx->global_param_mvo, previous.mvo_count, current.mvo_count - previous.mvo_count);
+			}
 
 			// Colour
-			drawOitList(ListType_Opaque, false, 1, ctx->global_param_op, previous.op_count, current.op_count);
-			drawOitList(ListType_Punch_Through, false, 1, ctx->global_param_pt, previous.pt_count, current.pt_count);
+			drawOitList(ListType_Opaque, false, 1, ctx->global_param_op, previous.op_count, current.op_count, opaqueModVols);
+			drawOitList(ListType_Punch_Through, false, 1, ctx->global_param_pt, previous.pt_count, current.pt_count, opaqueModVols);
 
 			// Translucent
 			bool appended = false;

@@ -61,8 +61,11 @@ public:
 		snprintf(s, sizeof(s), "%p", (void *)this);
 		return s;
 	}
-	// 16-bit formats are decoded to RGBA8 by the texture converter
-	bool Force32BitTexture(TextureType type) const override { return true; }
+	// 16-bit formats are decoded to RGBA8 by the texture converter. 8-bit (GPU palette index) textures
+	// must stay 8-bit: forcing them to 32 bits bakes the palette in, but the shader still treats them as indices.
+	bool Force32BitTexture(TextureType type) const override {
+		return type == TextureType::_5551 || type == TextureType::_565 || type == TextureType::_4444;
+	}
 	bool Delete() override {
 		metal::releaseHandle(handle);
 		handle = nullptr;
@@ -473,7 +476,10 @@ public:
 	void Term() override
 	{
 		textureCache.Clear();
-		metal::releaseHandle(fogTexture);
+		for (metal::Handle& h : fogRing) {
+			metal::releaseHandle(h);
+			h = nullptr;
+		}
 		fogTexture = nullptr;
 		for (metal::Handle& h : paletteRing) {
 			metal::releaseHandle(h);
@@ -709,8 +715,11 @@ private:
 		updateFogTable = false;
 		u8 texData[256];
 		MakeFogTexture(texData);
-		metal::releaseHandle(fogTexture);
-		fogTexture = metal::createTexture(128, 2, 1, metal::TexFormat::R8);
+		// rotate between textures created once (see checkPaletteTexture)
+		fogSlot = (fogSlot + 1) % kRingSlots;
+		if (fogRing[fogSlot] == nullptr)
+			fogRing[fogSlot] = metal::createTexture(128, 2, 1, metal::TexFormat::R8);
+		fogTexture = fogRing[fogSlot];
 		metal::uploadTextureLevel(fogTexture, 0, 128, 2, texData, 128);
 	}
 
@@ -721,7 +730,7 @@ private:
 		if (paletteTexture != nullptr && !updatePalette)
 			return;
 		updatePalette = false;
-		paletteSlot = (paletteSlot + 1) % kPaletteSlots;
+		paletteSlot = (paletteSlot + 1) % kRingSlots;
 		if (paletteRing[paletteSlot] == nullptr)
 			paletteRing[paletteSlot] = metal::createTexture(1024, 1, 1, metal::TexFormat::RGBA8);
 		paletteTexture = paletteRing[paletteSlot];
@@ -744,9 +753,11 @@ private:
 	bool renderLogged = false;
 	bool presentLogged = false;
 	bool rttLogged = false;
-	static constexpr int kPaletteSlots = 4;
-	metal::Handle paletteRing[kPaletteSlots] = {};
+	static constexpr int kRingSlots = 4;
+	metal::Handle paletteRing[kRingSlots] = {};
 	int paletteSlot = 0;
+	metal::Handle fogRing[kRingSlots] = {};
+	int fogSlot = 0;
 	metal::Handle rttBuffer = nullptr;
 	int rttBufferWidth = 0;
 	int rttBufferHeight = 0;

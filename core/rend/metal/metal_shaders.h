@@ -507,9 +507,9 @@ struct ModVolFragOut
 	float depth  [[depth(any)]];
 };
 
-vertex ModVolOut modVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
+static ModVolOut modVolTransform(float3 pos, constant VtxUniforms& u)
 {
-	float4 vpos = u.ndcMat * float4(in.pos, 1.0);
+	float4 vpos = u.ndcMat * float4(pos, 1.0);
 	ModVolOut o;
 	o.depthW = vpos.z;
 	vpos.w = 1.0;
@@ -517,6 +517,11 @@ vertex ModVolOut modVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& u 
 	vpos.y = -vpos.y;
 	o.position = vpos;
 	return o;
+}
+
+vertex ModVolOut modVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]])
+{
+	return modVolTransform(in.pos, u);
 }
 
 fragment ModVolFragOut modVolFragment(ModVolOut in [[stage_in]], constant float& shadowAlpha [[buffer(3)]])
@@ -597,3 +602,222 @@ fragment float4 quadFragment(QuadOut in [[stage_in]], texture2d<float> tex [[tex
 	return c;
 }
 )MSL";
+
+// Naomi 2 shaders, compiled with the main source (appended to it). Kept apart so that, should they fail to
+// compile, the rest of the renderer still works (Naomi 2 models are then not drawn).
+static const char kMetalN2ShaderSource[] = R"MSL(
+// ---- Naomi 2 (Elan T&L): the models are transformed and lit here ----
+// Same as the Vulkan renderer's N2LightShaderSource / N2VertexShaderSource. Layouts match metal::N2PolyUniforms
+// and N2LightModel (hw/pvr/ta_ctx.h).
+constant bool kN2LightOn [[function_constant(16)]];	// false for the per-pixel depth pass
+constant bool kN2Area1   [[function_constant(17)]];	// second volume of a two-volume polygon
+
+struct N2VtxIn
+{
+	float3 pos    [[attribute(0)]];
+	float4 base   [[attribute(1)]];
+	float4 offs   [[attribute(2)]];
+	float2 uv     [[attribute(3)]];
+	float3 normal [[attribute(4)]];
+};
+
+struct N2PolyUniforms
+{
+	float4x4 mvMat;
+	float4x4 normalMat;
+	float4x4 projMat;
+	int2 envMapping;
+	int bumpMapping;
+	int pad;
+	float2 glossCoef;
+	int2 constantColor;
+};
+
+struct N2Light
+{
+	float4 color;
+	float4 direction;	// parallel / spot
+	float4 position;	// spot / point
+	int parallel;
+	int routing;
+	int dmode;
+	int smode;
+	int2 diffuse;
+	int2 specular;
+	float attnDistA;
+	float attnDistB;
+	float attnAngleA;	// spot
+	float attnAngleB;
+	int distAttnMode;	// spot / point
+	int pad1;
+	int pad2;
+	int pad3;
+};
+
+struct N2LightModel
+{
+	N2Light lights[16];
+	float4 ambientBase[2];
+	float4 ambientOffset[2];
+	int2 ambientMaterialBase;
+	int2 ambientMaterialOffset;
+	int lightCount;
+	int useBaseOver;
+	int bumpId0;
+	int bumpId1;
+};
+
+#define LMODE_SINGLE_SIDED 0
+#define LMODE_DOUBLE_SIDED 1
+#define ROUTING_SPEC_TO_OFFSET 1
+#define ROUTING_DIFF_TO_OFFSET 2
+#define ROUTING_ALPHA 4
+#define ROUTING_SUB 8
+
+static void n2ComputeColors(thread float4& baseCol, thread float4& offsetCol, int volIdx, float3 position, float3 normal,
+		constant N2PolyUniforms& n2, device const N2LightModel& lm)
+{
+	if (n2.constantColor[volIdx] == 1)
+		return;
+	float3 diffuse = float3(0.0);
+	float3 specular = float3(0.0);
+	float diffuseAlpha = 0.0;
+	float specularAlpha = 0.0;
+	const float3 reflectDir = reflect(normalize(position), normal);
+	const float BASE_FACTOR = 2.0;
+
+	for (int i = 0; i < lm.lightCount && i < 16; i++)
+	{
+		device const N2Light& light = lm.lights[i];
+		float3 lightDir;	// direction to the light
+		float3 lightColor = light.color.rgb;
+		if (light.parallel == 1)
+		{
+			lightDir = normalize(light.direction.xyz);
+		}
+		else
+		{
+			lightDir = normalize(light.position.xyz - position);
+			if (light.attnDistA != 1.0 || light.attnDistB != 0.0)
+			{
+				float distance = length(light.position.xyz - position);
+				if (light.distAttnMode == 0)
+					distance = 1.0 / distance;
+				lightColor *= clamp(light.attnDistB * distance + light.attnDistA, 0.0, 1.0);
+			}
+			if (light.attnAngleA != 1.0 || light.attnAngleB != 0.0)
+			{
+				const float3 spotDir = light.direction.xyz;
+				const float cosAngle = 1.0 - max(0.0, dot(lightDir, spotDir));
+				lightColor *= clamp(cosAngle * light.attnAngleB + light.attnAngleA, 0.0, 1.0);
+			}
+		}
+		if (light.diffuse[volIdx] == 1)
+		{
+			float factor = (light.routing & ROUTING_SUB) != 0 ? -BASE_FACTOR : BASE_FACTOR;
+			if (light.dmode == LMODE_SINGLE_SIDED)
+				factor *= max(dot(normal, lightDir), 0.0);
+			else if (light.dmode == LMODE_DOUBLE_SIDED)
+				factor *= abs(dot(normal, lightDir));
+
+			if ((light.routing & ROUTING_ALPHA) != 0)
+				diffuseAlpha += lightColor.r * factor;
+			else if ((light.routing & ROUTING_DIFF_TO_OFFSET) == 0)
+				diffuse += lightColor * factor * baseCol.rgb;
+			else
+				specular += lightColor * factor * baseCol.rgb;
+		}
+		if (light.specular[volIdx] == 1)
+		{
+			float factor = (light.routing & ROUTING_SUB) != 0 ? -BASE_FACTOR : BASE_FACTOR;
+			if (light.smode == LMODE_SINGLE_SIDED)
+				factor *= clamp(pow(max(dot(lightDir, reflectDir), 0.0), n2.glossCoef[volIdx]), 0.0, 1.0);
+			else if (light.smode == LMODE_DOUBLE_SIDED)
+				factor *= clamp(pow(abs(dot(lightDir, reflectDir)), n2.glossCoef[volIdx]), 0.0, 1.0);
+
+			if ((light.routing & ROUTING_ALPHA) != 0)
+				specularAlpha += lightColor.r * factor;
+			else if ((light.routing & ROUTING_SPEC_TO_OFFSET) == 0)
+				diffuse += lightColor * factor * offsetCol.rgb;
+			else
+				specular += lightColor * factor * offsetCol.rgb;
+		}
+	}
+	// ambient light
+	if (lm.ambientMaterialBase[volIdx] == 1)
+		diffuse += lm.ambientBase[volIdx].rgb * baseCol.rgb;
+	else
+		diffuse += lm.ambientBase[volIdx].rgb;
+	if (lm.ambientMaterialOffset[volIdx] == 1)
+		specular += lm.ambientOffset[volIdx].rgb * offsetCol.rgb;
+	else
+		specular += lm.ambientOffset[volIdx].rgb;
+	baseCol.rgb = diffuse;
+	offsetCol.rgb = specular;
+
+	baseCol.a += diffuseAlpha;
+	offsetCol.a += specularAlpha;
+	if (lm.useBaseOver == 1)
+	{
+		const float4 overflow = max(baseCol - float4(1.0), float4(0.0));
+		offsetCol += overflow;
+	}
+	baseCol = clamp(baseCol, 0.0, 1.0);
+	offsetCol = clamp(offsetCol, 0.0, 1.0);
+}
+
+static VtxOut n2Transform(N2VtxIn in, constant VtxUniforms& u, constant N2PolyUniforms& n2, device const N2LightModel& lm)
+{
+	float4 vpos = n2.mvMat * float4(in.pos, 1.0);
+	VtxIn t;
+	t.base = in.base;
+	t.offs = in.offs;
+	t.uv = in.uv;
+	if (kN2LightOn)
+	{
+		const int vol = kN2Area1 ? 1 : 0;
+		const float3x3 normalMat = float3x3(n2.normalMat[0].xyz, n2.normalMat[1].xyz, n2.normalMat[2].xyz);
+		const float3 vnorm = normalize(normalMat * in.normal);
+		// bump mapping isn't implemented (neither in the Vulkan renderer): no lighting then
+		if (n2.bumpMapping == 0)
+		{
+			n2ComputeColors(t.base, t.offs, vol, vpos.xyz, vnorm, n2, lm);
+			if (!kTexture)
+				t.base += t.offs;
+		}
+		// cheap environment mapping
+		if (n2.envMapping[vol] == 1)
+			t.uv = clamp(t.uv + vnorm.xy / 2.0 + 0.5, 0.0, 1.0);
+	}
+	vpos = n2.projMat * vpos;
+	// perspective divide: the rest is the same as for the Dreamcast's screen-space vertices (z = 1/w)
+	t.pos = float3(vpos.xy / vpos.w, 1.0 / vpos.w);
+	return transformVertex(t, u);
+}
+
+vertex VtxOut n2Vertex(N2VtxIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]],
+		constant N2PolyUniforms& n2 [[buffer(4)]], device const N2LightModel& lm [[buffer(5)]])
+{
+	return n2Transform(in, u, n2, lm);
+}
+
+vertex VtxOut n2OitVertex(N2VtxIn in [[stage_in]], uint vid [[vertex_id]], constant VtxUniforms& u [[buffer(1)]],
+		constant int& polyNumber [[buffer(3)]], constant N2PolyUniforms& n2 [[buffer(4)]], device const N2LightModel& lm [[buffer(5)]])
+{
+	VtxOut o = n2Transform(in, u, n2, lm);
+	o.polyIndex = uint(polyNumber + int(vid));
+	return o;
+}
+
+// Naomi 2 modifier volumes (and the depth-only pass of Naomi 2 translucent polygons): model coordinates
+vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& u [[buffer(1)]],
+		constant N2PolyUniforms& n2 [[buffer(4)]])
+{
+	float4 vpos = n2.mvMat * float4(in.pos, 1.0);
+	vpos.z = min(vpos.z, -0.001);
+	vpos = n2.projMat * vpos;
+	return modVolTransform(float3(vpos.xy / vpos.w, 1.0 / vpos.w), u);
+}
+
+)MSL";
+

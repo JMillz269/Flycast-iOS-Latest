@@ -29,6 +29,15 @@ struct State
 	id<MTLLibrary> library = nil;
 	MTLVertexDescriptor *vertexDescriptor = nil;
 	MTLVertexDescriptor *vertexDescriptor1 = nil;	// two-volume polygons: second colours and uv
+	MTLVertexDescriptor *n2Descriptor = nil;		// Naomi 2: with the normals
+	MTLVertexDescriptor *n2Descriptor1 = nil;
+	bool n2Supported = false;		// the Naomi 2 shaders compiled
+	id<MTLBuffer> n2Lights = nil;	// the frame's light models
+	NSUInteger n2LightsOffset = 0;
+	NSUInteger n2LightsLength = 0;
+	id<MTLRenderPipelineState> modVolPipelineN2 = nil;
+	id<MTLRenderPipelineState> modVolPipelineOitN2 = nil;
+	id<MTLRenderPipelineState> depthPassPipelineN2 = nil;
 	// frame state, re-bound at the start of each render encoder
 	VertexUniforms vtxUniforms{};
 	FragmentUniforms fragUniforms{};
@@ -54,7 +63,7 @@ struct State
 	int oitHeight = 0;
 	int perPixelLayers = 32;
 	int64_t oitPixelBufferBytes = 512ll * 1024 * 1024;
-	id<MTLRenderPipelineState> trModVolPipelines[4] = {};
+	id<MTLRenderPipelineState> trModVolPipelines[8] = {};	// [mode + 4 * naomi2]
 	id<MTLRenderPipelineState> resolvePipelines[2] = {};
 	id<MTLRenderPipelineState> modVolPipelineOit = nil;
 	id<MTLDepthStencilState> disabledDepthState = nil;
@@ -564,7 +573,7 @@ M4_API static bool m4Init(id<MTLDevice> device)
 		m.allocators[i] = [device newCommandAllocator];
 	NSError *error = nil;
 	MTL4ArgumentTableDescriptor *vd = [MTL4ArgumentTableDescriptor new];
-	vd.maxBufferBindCount = 4;
+	vd.maxBufferBindCount = 6;	// geometry, uniforms, volumes, polygon number, Naomi 2 polygon, Naomi 2 lights
 	vd.initializeBindings = YES;
 	m.vertexTable = [device newArgumentTableWithDescriptor:vd error:&error];
 	MTL4ArgumentTableDescriptor *fd = [MTL4ArgumentTableDescriptor new];
@@ -686,6 +695,7 @@ uint64_t pipelineKey(const DrawState& s)
 	k |= (uint64_t)s.shadowed << 25;
 	k |= (uint64_t)s.area1 << 26;
 	k |= (uint64_t)(s.oitPass >= 0 && s.depthWrite) << 27;
+	k |= (uint64_t)s.naomi2 << 28;
 	return k;
 }
 
@@ -712,6 +722,7 @@ DrawState stateFromKey(uint64_t k)
 	s.shadowed = (k >> 25) & 1;
 	s.area1 = (k >> 26) & 1;
 	s.depthWrite = (k >> 27) & 1;
+	s.naomi2 = (k >> 28) & 1;
 	return s;
 }
 
@@ -733,11 +744,22 @@ static MTLFunctionConstantValues *constantValues(const DrawState& s)
 	setInt(cv, s.fog, 12);
 	setInt(cv, s.palette, 13);
 	setBool(cv, s.shadowed, 14);
+	// Naomi 2: no lighting for the per-pixel depth pass (as with Vulkan), second volume of two-volume polygons
+	setBool(cv, s.naomi2 && s.oitPass != 0, 16);
+	setBool(cv, s.area1, 17);
 	return cv;
 }
 
 static NSString *vertexFunctionName(const DrawState& s) {
+	if (s.naomi2)
+		return s.oitPass == 2 ? @"n2OitVertex" : @"n2Vertex";
 	return s.oitPass == 2 ? @"oitVertex" : @"mainVertex";
+}
+
+static MTLVertexDescriptor *vertexDescriptorFor(const DrawState& s) {
+	if (s.naomi2)
+		return s.area1 ? g->n2Descriptor1 : g->n2Descriptor;
+	return s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
 }
 static NSString *fragmentFunctionName(const DrawState& s) {
 	return s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
@@ -755,7 +777,7 @@ MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError 
 	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
 	d.vertexFunction = vs;
 	d.fragmentFunction = fs;
-	d.vertexDescriptor = s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
+	d.vertexDescriptor = vertexDescriptorFor(s);
 	if (s.oitPass == 2)
 	{
 		// attachment-less pass: the fragments only go to the per-pixel lists
@@ -826,7 +848,7 @@ M4_API static id<MTLRenderPipelineState> m4CreatePipeline(const DrawState& s, NS
 	MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
 	d.vertexFunctionDescriptor = m4Function(vertexFunctionName(s), cv);
 	d.fragmentFunctionDescriptor = m4Function(fragmentFunctionName(s), cv);
-	d.vertexDescriptor = s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
+	d.vertexDescriptor = vertexDescriptorFor(s);
 	d.rasterSampleCount = 1;
 	id<MTL4Compiler> compiler = (id<MTL4Compiler>)g->m4.compiler;
 	// The per-pixel depth and append pipelines write no colour, and the archiver rejects them: not archived
@@ -943,7 +965,7 @@ static id<MTLRenderPipelineState> createPipeline(const DrawState& s, NSError **e
 static NSString *cachePrefix()
 {
 	// The file names depend on the shader source so that a new build doesn't reuse stale code
-	const std::string source(kMetalShaderSource);
+	const std::string source = std::string(kMetalShaderSource) + kMetalN2ShaderSource;
 	const size_t hash = std::hash<std::string>()(source) ^ ((size_t)g->perPixelLayers << 1);
 	return [NSString stringWithFormat:@"flycast-metal-%016zx.", hash];
 }
@@ -1122,6 +1144,8 @@ static void preloadPipelines()
 		{
 			if (state->stopPreload)
 				break;
+			if (stateFromKey(key).naomi2 && !state->n2Supported)
+				continue;
 			{
 				std::lock_guard<std::mutex> lock(state->pipelineMutex);
 				if (state->pipelines.count(key) != 0)
@@ -1341,11 +1365,12 @@ bool createGameTargets(int width, int height)
 }
 
 // kind: 0 = volume (stencil only), 1 = final (darken), 2 = depth pass (main vertices, depth only)
-id<MTLRenderPipelineState> makeModVolPipeline(int kind, bool oitLayout = false)
+// naomi2: model-space coordinates, transformed with the Naomi 2 matrices
+id<MTLRenderPipelineState> makeModVolPipeline(int kind, bool oitLayout = false, bool naomi2 = false)
 {
 	const bool final = kind == 1;
 	NSError *error = nil;
-	id<MTLFunction> vs = [g->library newFunctionWithName:@"modVolVertex"];
+	id<MTLFunction> vs = [g->library newFunctionWithName:naomi2 ? @"n2ModVolVertex" : @"modVolVertex"];
 	id<MTLFunction> fs = [g->library newFunctionWithName:@"modVolFragment"];
 	if (vs == nil || fs == nil)
 		return nil;
@@ -1464,6 +1489,12 @@ bool initModVols()
 	g->modVolFinalPipeline = makeModVolPipeline(1);
 	g->depthPassPipeline = makeModVolPipeline(2);
 	g->modVolPipelineOit = makeModVolPipeline(0, true);
+	if (g->n2Supported)
+	{
+		g->modVolPipelineN2 = makeModVolPipeline(0, false, true);
+		g->modVolPipelineOitN2 = makeModVolPipeline(0, true, true);
+		g->depthPassPipelineN2 = makeModVolPipeline(2, false, true);
+	}
 	MTLDepthStencilDescriptor *dp = [MTLDepthStencilDescriptor new];
 	dp.depthCompareFunction = MTLCompareFunctionGreaterEqual;
 	dp.depthWriteEnabled = YES;
@@ -1549,9 +1580,20 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	MTLCompileOptions *options = [MTLCompileOptions new];
 	const int layers = std::clamp(perPixelLayers, 8, 128);
 	options.preprocessorMacros = @{ @"MAX_PIXELS_PER_FRAGMENT": @(layers) };
-	g->library = [ctx->getDevice() newLibraryWithSource:[NSString stringWithUTF8String:kMetalShaderSource]
+	// The Naomi 2 shaders are appended to the main source. Should they not compile, the rest still works.
+	NSString *mainSource = [NSString stringWithUTF8String:kMetalShaderSource];
+	g->library = [ctx->getDevice() newLibraryWithSource:[mainSource stringByAppendingString:[NSString stringWithUTF8String:kMetalN2ShaderSource]]
 												 options:options
 												   error:&error];
+	if (g->library != nil)
+		g->n2Supported = true;
+	else
+	{
+		ERROR_LOG(RENDERER, "Metal: Naomi 2 shader compilation failed, Naomi 2 models won't be drawn: %s",
+				error != nil ? [[error localizedDescription] UTF8String] : "?");
+		error = nil;
+		g->library = [ctx->getDevice() newLibraryWithSource:mainSource options:options error:&error];
+	}
 	if (g->library == nil) {
 		ERROR_LOG(RENDERER, "Metal: MSL compilation failed: %s", [[error localizedDescription] UTF8String]);
 		delete g;
@@ -1585,6 +1627,17 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	vd1.attributes[2].offset = 32;
 	vd1.attributes[3].offset = 36;
 	g->vertexDescriptor1 = vd1;
+	// struct Vertex: Naomi 2 normal nx/ny/nz @44
+	MTLVertexDescriptor *n2 = [vd copy];
+	n2.attributes[4].format = MTLVertexFormatFloat3;
+	n2.attributes[4].offset = 44;
+	n2.attributes[4].bufferIndex = 0;
+	g->n2Descriptor = n2;
+	MTLVertexDescriptor *n2v1 = [vd1 copy];
+	n2v1.attributes[4].format = MTLVertexFormatFloat3;
+	n2v1.attributes[4].offset = 44;
+	n2v1.attributes[4].bufferIndex = 0;
+	g->n2Descriptor1 = n2v1;
 	MTLDepthStencilDescriptor *off = [MTLDepthStencilDescriptor new];
 	off.depthCompareFunction = MTLCompareFunctionAlways;
 	off.depthWriteEnabled = NO;
@@ -1937,6 +1990,7 @@ void endGameFrame()
 	g->vertexBuffer = nil;
 	g->indexBuffer = nil;
 	g->modVolBuffer = nil;
+	g->n2Lights = nil;
 	g->frameUniformsSet = false;
 	g->oitActive = false;
 	g->oitLayout = false;
@@ -1991,6 +2045,8 @@ static void bindFrameState()
 		enc_setVertexBuffer(g->vertexBuffer, g->vertexOffset, 0);
 	if (g->modVolBuffer != nil)
 		enc_setVertexBuffer(g->modVolBuffer, g->modVolOffset, 2);
+	if (g->n2Lights != nil)
+		enc_setVertexBuffer(g->n2Lights, g->n2LightsOffset, 5);
 	if (g->frameUniformsSet)
 	{
 		enc_setVertexBytes(&g->vtxUniforms, sizeof(g->vtxUniforms), 1);
@@ -2172,14 +2228,65 @@ void uploadModVolGeometry(const void *triangles, size_t bytes)
 	}
 }
 
-void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount)
+bool naomi2Supported() {
+	return g != nullptr && g->n2Supported;
+}
+
+void uploadN2LightModels(const void *models, size_t bytes)
+{
+	if (!gameFrameActive())
+		return;
+	// The vertex shader reads a light model even with no lights: always upload one
+	static const uint8_t empty[kN2LightModelSize] = {};
+	if (bytes < kN2LightModelSize)
+	{
+		models = empty;
+		bytes = kN2LightModelSize;
+	}
+	g->n2Lights = nil;
+	g->n2LightsOffset = 0;
+	g->n2LightsLength = 0;
+	if (g->useM4)
+	{
+		void *dst = ringAlloc(bytes, g->n2Lights, g->n2LightsOffset);
+		if (dst != nullptr)
+			memcpy(dst, models, bytes);
+		else
+			g->n2Lights = nil;
+	}
+	else
+		g->n2Lights = [MetalContext::Instance()->getDevice() newBufferWithBytes:models length:bytes options:MTLResourceStorageModeShared];
+	if (g->n2Lights != nil)
+	{
+		g->n2LightsLength = bytes;
+		enc_setVertexBuffer(g->n2Lights, g->n2LightsOffset, 5);
+	}
+}
+
+void setN2Polygon(const N2PolyUniforms& uniforms, int lightModel)
+{
+	if (!gameFrameActive())
+		return;
+	static_assert(sizeof(N2PolyUniforms) == 224, "N2PolyUniforms must match the MSL struct");
+	enc_setVertexBytes(&uniforms, sizeof(uniforms), 4);
+	if (g->n2Lights != nil)
+	{
+		NSUInteger offset = lightModel > 0 ? (NSUInteger)lightModel * kN2LightModelSize : 0;
+		if (offset + kN2LightModelSize > g->n2LightsLength)
+			offset = 0;
+		enc_setVertexBuffer(g->n2Lights, g->n2LightsOffset + offset, 5);
+	}
+}
+
+void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2)
 {
 	if (!gameFrameActive() || g->modVolBuffer == nil || triangleCount == 0 || !initModVols())
 		return;
 	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolLength)
 		return;
 	const int m = (int)mode;
-	id<MTLRenderPipelineState> pipeline = g->oitLayout ? g->modVolPipelineOit : g->modVolPipeline;
+	id<MTLRenderPipelineState> pipeline = naomi2 ? (g->oitLayout ? g->modVolPipelineOitN2 : g->modVolPipelineN2)
+			: g->oitLayout ? g->modVolPipelineOit : g->modVolPipeline;
 	if (pipeline == nil)
 		return;
 	enc_setPipeline(pipeline);
@@ -2191,14 +2298,16 @@ void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t 
 	enc_draw(MTLPrimitiveTypeTriangle, firstTriangle * 3, triangleCount * 3);
 }
 
-void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount)
+void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount, bool naomi2)
 {
-	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || indexCount == 0 || !initModVols()
-			|| g->depthPassPipeline == nil)
+	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || indexCount == 0 || !initModVols())
+		return;
+	id<MTLRenderPipelineState> pipeline = naomi2 ? g->depthPassPipelineN2 : g->depthPassPipeline;
+	if (pipeline == nil)
 		return;
 	if ((size_t)(firstIndex + indexCount) * 4 > g->indexLength)
 		return;
-	enc_setPipeline(g->depthPassPipeline);
+	enc_setPipeline(pipeline);
 	enc_setDepthStencil(g->depthPassState);
 	enc_setCull(cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone);
 	const float unused = 0.f;
@@ -2781,16 +2890,17 @@ void setPolyNumber(int polyNumber)
 		enc_setVertexBytes(&polyNumber, sizeof(polyNumber), 3);
 }
 
-static id<MTLRenderPipelineState> getTrModVolPipeline(int mode)
+static id<MTLRenderPipelineState> getTrModVolPipeline(int mode, bool naomi2)
 {
-	if (g->trModVolPipelines[mode] != nil)
-		return g->trModVolPipelines[mode];
-	if (!initModVols())
+	const int idx = mode + (naomi2 ? 4 : 0);
+	if (g->trModVolPipelines[idx] != nil)
+		return g->trModVolPipelines[idx];
+	if (!initModVols() || (naomi2 && !g->n2Supported))
 		return nil;
 	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
 	setInt(cv, mode, 15);
 	NSError *error = nil;
-	id<MTLFunction> vs = [g->library newFunctionWithName:@"modVolVertex"];
+	id<MTLFunction> vs = [g->library newFunctionWithName:naomi2 ? @"n2ModVolVertex" : @"modVolVertex"];
 	id<MTLFunction> fs = [g->library newFunctionWithName:@"oitTrModVolFragment" constantValues:cv error:&error];
 	if (vs == nil || fs == nil) {
 		ERROR_LOG(RENDERER, "Metal: translucent modifier volume shader failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
@@ -2801,19 +2911,19 @@ static id<MTLRenderPipelineState> getTrModVolPipeline(int mode)
 	d.fragmentFunction = fs;
 	d.vertexDescriptor = g->modVolDescriptor;
 	d.rasterSampleCount = 1;
-	g->trModVolPipelines[mode] = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
-	if (g->trModVolPipelines[mode] == nil)
+	g->trModVolPipelines[idx] = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+	if (g->trModVolPipelines[idx] == nil)
 		ERROR_LOG(RENDERER, "Metal: translucent modifier volume pipeline failed: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
-	return g->trModVolPipelines[mode];
+	return g->trModVolPipelines[idx];
 }
 
-void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount)
+void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2)
 {
 	if (!gameFrameActive() || !g->oitAttachmentless || g->modVolBuffer == nil || triangleCount == 0)
 		return;
 	if ((size_t)(firstTriangle + triangleCount) * 36 > g->modVolLength)
 		return;
-	id<MTLRenderPipelineState> pipeline = getTrModVolPipeline((int)mode);
+	id<MTLRenderPipelineState> pipeline = getTrModVolPipeline((int)mode, naomi2);
 	if (pipeline == nil)
 		return;
 	enc_setPipeline(pipeline);

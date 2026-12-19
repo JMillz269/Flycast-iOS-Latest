@@ -36,6 +36,8 @@
 #include <vector>
 
 static_assert(sizeof(Vertex) == metal::kVertexStride, "Vertex layout changed, update the Metal vertex descriptor");
+static_assert(offsetof(Vertex, nx) == 44, "Vertex layout changed, update the Naomi 2 vertex descriptor");
+static_assert(sizeof(N2LightModel) == metal::kN2LightModelSize, "N2LightModel layout changed, update the MSL struct");
 
 // ---------------------------------------------------------------------------------------------
 // Textures
@@ -236,6 +238,7 @@ public:
 				ctx->idx.data(), ctx->idx.size() * sizeof(u32));
 		if (config::ModifierVolumes && !ctx->modtrig.empty())
 			metal::uploadModVolGeometry(ctx->modtrig.data(), ctx->modtrig.size() * sizeof(ModTriangle));
+		uploadN2LightModels(*ctx);
 		metal::setFrameUniforms(vtx, frag, fogTexture, paletteTexture);
 		metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
 
@@ -295,6 +298,38 @@ private:
 		return u;
 	}
 
+	// ---- Naomi 2 (same parameters as the Vulkan renderer's packNaomi2Uniforms) ----
+	void uploadN2LightModels(const rend_context& ctx)
+	{
+		if (settings.platform.isNaomi2())
+			metal::uploadN2LightModels(ctx.lightModels.data(), ctx.lightModels.size() * sizeof(N2LightModel));
+	}
+
+	void setN2Polygon(const PolyParam& pp)
+	{
+		metal::N2PolyUniforms u{};
+		memcpy(u.mvMat, rendContext->matrices[pp.mvMatrix].mat, sizeof(u.mvMat));
+		memcpy(u.normalMat, rendContext->matrices[pp.normalMatrix].mat, sizeof(u.normalMat));
+		memcpy(u.projMat, rendContext->matrices[pp.projMatrix].mat, sizeof(u.projMat));
+		u.bumpMapping = pp.pcw.Texture == 1 && pp.tcw.PixelFmt == PixelBumpMap;
+		for (int i = 0; i < 2; i++)
+		{
+			u.envMapping[i] = pp.envMapping[i];
+			u.glossCoef[i] = pp.glossCoef[i];
+			u.constantColor[i] = pp.constantColor[i];
+		}
+		metal::setN2Polygon(u, pp.lightModel);
+	}
+
+	// A Naomi 2 modifier volume only needs the model-view and projection matrices
+	void setN2ModVol(const ModifierVolumeParam& param)
+	{
+		metal::N2PolyUniforms u{};
+		memcpy(u.mvMat, rendContext->matrices[param.mvMatrix].mat, sizeof(u.mvMat));
+		memcpy(u.projMat, rendContext->matrices[param.projMatrix].mat, sizeof(u.projMat));
+		metal::setN2Polygon(u, 0);
+	}
+
 	void drawList(u32 listType, bool sortTriangles, const std::vector<PolyParam>& polys, u32 first, u32 last)
 	{
 		if (first == last)
@@ -329,24 +364,26 @@ private:
 			const ModifierVolumeParam& param = params[cmv];
 			if (param.count == 0)
 				continue;
-			if (param.isNaomi2())
-				// TODO Naomi 2 modifier volumes are transformed by the N2 vertex shader
+			const bool n2 = param.isNaomi2();
+			if (n2 && !metal::naomi2Supported())
 				continue;
 			const u32 mvMode = param.isp.DepthMode;
 			if (modBase == -1)
 				modBase = param.first;
 
 			setTileClipScissor(param.tileclip);
+			if (n2)
+				setN2ModVol(param);	// also used by the sum below, as in the Vulkan renderer
 			if (!param.isp.VolumeLast && mvMode > 0)
-				metal::drawModVol(metal::ModVolMode::Or, param.isp.CullMode, param.first, param.count);	// open volume or quad
+				metal::drawModVol(metal::ModVolMode::Or, param.isp.CullMode, param.first, param.count, n2);	// open volume or quad
 			else
-				metal::drawModVol(metal::ModVolMode::Xor, param.isp.CullMode, param.first, param.count);	// closed volume
+				metal::drawModVol(metal::ModVolMode::Xor, param.isp.CullMode, param.first, param.count, n2);	// closed volume
 
 			if (mvMode == 1 || mvMode == 2)
 			{
 				// Sum the area
 				metal::drawModVol(mvMode == 1 ? metal::ModVolMode::Inclusion : metal::ModVolMode::Exclusion,
-						param.isp.CullMode, modBase, param.first + param.count - modBase);
+						param.isp.CullMode, modBase, param.first + param.count - modBase, n2);
 				modBase = -1;
 			}
 		}
@@ -369,8 +406,14 @@ private:
 				const PolyParam& polyParam = rendContext->global_param_tr[param.polyIndex];
 				if (polyParam.isp.ZWriteDis)
 					continue;
+				if (polyParam.isNaomi2())
+				{
+					if (!metal::naomi2Supported())
+						continue;
+					setN2Polygon(polyParam);
+				}
 				setTileClipScissor(polyParam.tileclip);
-				metal::drawDepthPass(polyParam.isp.CullMode, param.first, param.count);
+				metal::drawDepthPass(polyParam.isp.CullMode, param.first, param.count, polyParam.isNaomi2());
 			}
 		}
 	}
@@ -378,6 +421,8 @@ private:
 
 	void drawPoly(u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count, PolyVariant v = {})
 	{
+		if (poly.isNaomi2() && !metal::naomi2Supported())
+			return;
 		const TSP tsp0 = v.area1 ? poly.tsp1 : poly.tsp;
 		const TCW tcw0 = v.area1 ? poly.tcw1 : poly.tcw;
 		BaseTextureCacheData *texture = v.area1 ? poly.texture1 : poly.texture;
@@ -445,6 +490,7 @@ private:
 		st.oitPass = v.oitPass;
 		st.area1 = v.area1;
 		st.shadowed = v.shadowed;
+		st.naomi2 = poly.isNaomi2();
 		if (v.oitPass < 0)
 		{
 			if (listType == ListType_Punch_Through || sortTriangles)
@@ -494,6 +540,8 @@ private:
 			st.triangleList = false;
 		}
 		metal::setState(st);
+		if (st.naomi2)
+			setN2Polygon(poly);
 
 		if (v.oitPass == 2)
 		{
@@ -570,8 +618,9 @@ private:
 			const ModifierVolumeParam& param = params[cmv];
 			if (param.count == 0)
 				continue;
-			if (param.isNaomi2())
-				continue;	// TODO Naomi 2
+			const bool n2 = param.isNaomi2();
+			if (n2 && !metal::naomi2Supported())
+				continue;
 			const u32 mvMode = param.isp.DepthMode;
 			if (modBase == -1)
 				modBase = param.first;
@@ -579,12 +628,16 @@ private:
 			if (Translucent)
 			{
 				metal::setScissor(baseScissor.origin.x, baseScissor.origin.y, baseScissor.size.x, baseScissor.size.y);
-				metal::drawTrModVol(mode, param.isp.CullMode, param.first, param.count);
+				if (n2)
+					setN2ModVol(param);
+				metal::drawTrModVol(mode, param.isp.CullMode, param.first, param.count, n2);
 			}
 			else
 			{
 				setTileClipScissor(param.tileclip);
-				metal::drawModVol(mode, param.isp.CullMode, param.first, param.count);
+				if (n2)
+					setN2ModVol(param);
+				metal::drawModVol(mode, param.isp.CullMode, param.first, param.count, n2);
 				modVolsInPass = true;
 			}
 			if (mvMode == 1 || mvMode == 2)
@@ -594,11 +647,13 @@ private:
 				if (Translucent)
 				{
 					metal::oitAppendBarrier();
-					metal::drawTrModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase);
+					if (n2)
+						setN2ModVol(param);	// the barrier starts a new encoder
+					metal::drawTrModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase, n2);
 					metal::oitAppendBarrier();
 				}
 				else
-					metal::drawModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase);
+					metal::drawModVol(sum, param.isp.CullMode, modBase, param.first + param.count - modBase, n2);
 				modBase = -1;
 			}
 		}
@@ -626,6 +681,7 @@ private:
 				ctx->idx.data(), ctx->idx.size() * sizeof(u32));
 		if (config::ModifierVolumes && !ctx->modtrig.empty())
 			metal::uploadModVolGeometry(ctx->modtrig.data(), ctx->modtrig.size() * sizeof(ModTriangle));
+		uploadN2LightModels(*ctx);
 
 		// Translucent polygon parameters for the resolve pass
 		trPolyParams.resize(ctx->global_param_tr.size() * 2);

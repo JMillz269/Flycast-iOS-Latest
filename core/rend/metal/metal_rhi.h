@@ -18,6 +18,8 @@ typedef void *Handle;	// retained Metal object (MTLTexture), null if invalid
 
 // sizeof(Vertex) in hw/pvr/ta_ctx.h, checked by a static_assert in metal_renderer.cpp
 constexpr int kVertexStride = 56;
+// sizeof(N2LightModel) in hw/pvr/ta_ctx.h, also checked there
+constexpr size_t kN2LightModelSize = 1888;
 
 enum class TexFormat { RGBA8, R8 };
 
@@ -81,6 +83,21 @@ struct DrawState
 	int oitPass = -1;		// -1 = normal renderer, 0 = depth/stencil, 1 = colour, 2 = translucent append
 	bool shadowed = false;	// opaque pixel inside a modifier volume: darken
 	bool area1 = false;		// two-volume polygon: use the second set of vertex colours and uv
+	// Naomi 2: model-space vertices, transformed and lit by the vertex shader (set setN2Polygon first)
+	bool naomi2 = false;
+};
+
+// Naomi 2 polygon or modifier volume: Elan transform and lighting parameters. Layout matches the MSL struct.
+struct N2PolyUniforms
+{
+	float mvMat[16];		// column-major, as in rend_context::matrices
+	float normalMat[16];
+	float projMat[16];
+	int envMapping[2];
+	int bumpMapping;
+	int pad;
+	float glossCoef[2];
+	int constantColor[2];
 };
 
 struct SamplerDesc
@@ -137,9 +154,18 @@ void drawIndexed(uint32_t firstIndex, uint32_t indexCount);
 // Modifier volumes. The triangles (ModTriangle, 3 x float3 per triangle) are uploaded once per frame.
 enum class ModVolMode { Xor, Or, Inclusion, Exclusion };
 void uploadModVolGeometry(const void *triangles, size_t bytes);
-void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount);
+// naomi2: model-space volume, transformed with the matrices of the last setN2Polygon
+void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2 = false);
 // Writes the depth of translucent triangles (no colour), for multi-pass frames (Cosmic Smash)
-void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount);
+void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount, bool naomi2 = false);
+
+// ---- Naomi 2 ----
+// false if the Naomi 2 shaders couldn't be built (Naomi 2 models can't be drawn then)
+bool naomi2Supported();
+// The frame's light models (array of N2LightModel, hw/pvr/ta_ctx.h), after uploadGeometry
+void uploadN2LightModels(const void *models, size_t bytes);
+// Matrices and lighting parameters for the next Naomi 2 draws. lightModel: index in the uploaded models.
+void setN2Polygon(const N2PolyUniforms& uniforms, int lightModel);
 // Darkens the pixels left inside the volumes: draws indices [0, 4) of the main geometry (the background quad)
 void drawModVolFinal(float shadowAlpha);
 
@@ -155,7 +181,7 @@ void oitBeginGeometryPass();
 void oitBeginAppendPass();
 // Makes the previous translucent modifier volume steps visible to the next ones
 void oitAppendBarrier();
-void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount);
+void drawTrModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount, bool naomi2 = false);
 void oitResolve(bool dithering);
 // 2 words per translucent polygon (tsp/isp/pcw, tsp1), see the Vulkan OIT renderer
 void oitUploadPolyParams(const uint32_t *data, size_t words);

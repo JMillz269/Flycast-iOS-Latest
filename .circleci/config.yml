@@ -10,7 +10,7 @@ version: 2.1
 parameters:
   xcode-version:
     type: string
-    default: "16.4.0"
+    default: "26.6.0"  # iOS 26 SDK (Metal 4); the app still targets iOS 15
   resource-class:
     type: string
     default: "m4pro.medium"
@@ -60,7 +60,7 @@ jobs:
 
       - restore_cache:
           keys:
-            - openmp-xcframework-v1-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
+            - openmp-xcframework-v1-xcode-<< pipeline.parameters.xcode-version >>-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
 
       - run:
           name: Build OpenMP.xcframework
@@ -73,7 +73,7 @@ jobs:
           no_output_timeout: 30m
 
       - save_cache:
-          key: openmp-xcframework-v1-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
+          key: openmp-xcframework-v1-xcode-<< pipeline.parameters.xcode-version >>-{{ checksum "shell/apple/emulator-ios/OpenMP/build_ios_openmp.sh" }}
           paths:
             - shell/apple/emulator-ios/OpenMP/OpenMP.xcframework
 

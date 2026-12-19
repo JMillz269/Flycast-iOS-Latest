@@ -103,6 +103,12 @@ void releaseHandle(Handle handle);
 bool beginGameFrame(int width, int height, bool clear);
 void endGameFrame();
 bool gameFrameActive();
+
+// Render to texture: a colour texture that can be rendered to and sampled (RGBA8)
+Handle createRenderTexture(int width, int height);
+bool beginTextureFrame(Handle target, int width, int height);	// always clears; end with endGameFrame()
+// Copies a render texture to CPU memory (RGBA8, tightly packed). Waits for the GPU.
+bool readRenderTexture(Handle texture, int width, int height, void *dst);
 bool hasGameTarget();
 
 void uploadGeometry(const void *vertices, size_t vertexBytes, const void *indices, size_t indexBytes);

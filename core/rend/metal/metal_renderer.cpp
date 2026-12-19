@@ -20,6 +20,7 @@
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
 #include "rend/sorter.h"
+#include "hw/pvr/pvr_mem.h"
 #include "cfg/option.h"
 #include "wsi/context.h"
 #include "ui/gui.h"
@@ -46,6 +47,9 @@ public:
 	MetalTexture(TSP tsp = {}, TCW tcw = {}, int area = 0) : BaseTextureCacheData(tsp, tcw, area) {}
 	MetalTexture(MetalTexture&& other) : BaseTextureCacheData(std::move(other)) {
 		std::swap(handle, other.handle);
+		std::swap(renderTarget, other.renderTarget);
+		std::swap(rtWidth, other.rtWidth);
+		std::swap(rtHeight, other.rtHeight);
 	}
 	~MetalTexture() override {
 		metal::releaseHandle(handle);
@@ -66,8 +70,28 @@ public:
 	}
 	metal::Handle getHandle() const { return handle; }
 
+	// Turns this texture into a render target of the given size (render to texture)
+	metal::Handle getRenderTarget(int width, int height)
+	{
+		if (handle == nullptr || !renderTarget || rtWidth != width || rtHeight != height)
+		{
+			metal::Handle newHandle = metal::createRenderTexture(width, height);
+			if (newHandle == nullptr)
+				return nullptr;
+			metal::releaseHandle(handle);
+			handle = newHandle;
+			renderTarget = true;
+			rtWidth = width;
+			rtHeight = height;
+		}
+		return handle;
+	}
+
 private:
 	metal::Handle handle = nullptr;
+	bool renderTarget = false;
+	int rtWidth = 0;
+	int rtHeight = 0;
 };
 
 void MetalTexture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped, bool mipmapsIncluded)
@@ -147,6 +171,7 @@ void MetalTexture::UploadToGPU(int width, int height, const u8 *data, bool mipma
 	// the old texture stays alive as long as in-flight command buffers reference it
 	metal::releaseHandle(handle);
 	handle = newHandle;
+	renderTarget = false;
 }
 
 class MetalTextureCache final : public BaseTextureCache<MetalTexture>
@@ -168,12 +193,16 @@ class MetalDrawer
 {
 public:
 	// Draws the whole frame into the game render target. Returns false if nothing could be drawn.
-	bool draw(rend_context *ctx, metal::Handle fogTexture, metal::Handle paletteTexture)
+	// rttTarget: render into this texture (render to texture) instead of the game render target
+	bool draw(rend_context *ctx, metal::Handle fogTexture, metal::Handle paletteTexture, metal::Handle rttTarget = nullptr)
 	{
 		rendContext = ctx;
 		const int width = ctx->framebufferWidth;
 		const int height = ctx->framebufferHeight;
-		if (!metal::beginGameFrame(width, height, ctx->clearFramebuffer))
+		const bool started = rttTarget != nullptr
+				? metal::beginTextureFrame(rttTarget, width, height)
+				: metal::beginGameFrame(width, height, ctx->clearFramebuffer);
+		if (!started)
 			return false;
 
 		dithering = config::EmulateFramebuffer && ctx->fb_W_CTRL.fb_dither && ctx->fb_W_CTRL.fb_packmode <= 3;
@@ -446,8 +475,13 @@ public:
 		textureCache.Clear();
 		metal::releaseHandle(fogTexture);
 		fogTexture = nullptr;
-		metal::releaseHandle(paletteTexture);
+		for (metal::Handle& h : paletteRing) {
+			metal::releaseHandle(h);
+			h = nullptr;
+		}
 		paletteTexture = nullptr;
+		metal::releaseHandle(rttBuffer);
+		rttBuffer = nullptr;
 		metal::releaseHandle(framebufferTexture);
 		framebufferTexture = nullptr;
 		metal::term();
@@ -492,11 +526,7 @@ public:
 	{
 		if (rendContext->isRTT)
 		{
-			// TODO render to texture
-			if (!rttWarned) {
-				WARN_LOG(RENDERER, "Metal: render-to-texture is not implemented yet");
-				rttWarned = true;
-			}
+			renderToTexture();
 			return false;
 		}
 		if (!drawer.draw(rendContext, fogTexture, paletteTexture))
@@ -621,6 +651,55 @@ private:
 		return true;
 	}
 
+	// Same flow as the Vulkan renderer's TextureDrawer
+	void renderToTexture()
+	{
+		const u32 textureAddr = rendContext->fb_W_SOF1 & VRAM_MASK;
+		const int width = rendContext->framebufferWidth;
+		const int height = rendContext->framebufferHeight;
+		if (width <= 0 || height <= 0)
+			return;
+		if (!rttLogged) {
+			NOTICE_LOG(RENDERER, "Metal: first render to texture (%d x %d @ %06x, %s)", width, height, textureAddr,
+					config::RenderToTextureBuffer ? "copy to VRAM" : "GPU texture");
+			rttLogged = true;
+		}
+		if (!config::RenderToTextureBuffer)
+		{
+			int wpo2, hpo2;
+			getPvrFramebufferSize(*rendContext, wpo2, hpo2);
+			MetalTexture *texture = textureCache.getRTTexture(textureAddr, rendContext->fb_W_CTRL.fb_packmode, wpo2, hpo2);
+			metal::Handle target = texture->getRenderTarget(width, height);
+			if (target == nullptr)
+				return;
+			drawer.draw(rendContext, fogTexture, paletteTexture, target);
+			texture->dirty = 0;
+			texture->unprotectVRam();
+		}
+		else
+		{
+			// Render, read back and write the result to VRAM in the requested pixel format
+			if (rttBuffer == nullptr || rttBufferWidth != width || rttBufferHeight != height)
+			{
+				metal::releaseHandle(rttBuffer);
+				rttBuffer = metal::createRenderTexture(width, height);
+				rttBufferWidth = width;
+				rttBufferHeight = height;
+				if (rttBuffer == nullptr)
+					return;
+			}
+			if (!drawer.draw(rendContext, fogTexture, paletteTexture, rttBuffer))
+				return;
+			PixelBuffer<u32> tmpBuf;
+			tmpBuf.init(width, height);
+			if (!metal::readRenderTexture(rttBuffer, width, height, tmpBuf.data()))
+				return;
+			u16 *dst = (u16 *)&vram[textureAddr];
+			WriteTextureToVRam(width, height, (u8 *)tmpBuf.data(), dst, rendContext->fb_W_CTRL,
+					rendContext->fb_W_LINESTRIDE * 8, rendContext->fbClip);
+		}
+	}
+
 	void checkFogTexture()
 	{
 		if (fogTexture == nullptr)
@@ -635,13 +714,17 @@ private:
 		metal::uploadTextureLevel(fogTexture, 0, 128, 2, texData, 128);
 	}
 
+	// The palette changes every frame in many games. Rotate between a few textures created once,
+	// so the CPU never overwrites a palette that a frame still being drawn by the GPU is reading.
 	void checkPaletteTexture()
 	{
 		if (paletteTexture != nullptr && !updatePalette)
 			return;
 		updatePalette = false;
-		metal::releaseHandle(paletteTexture);
-		paletteTexture = metal::createTexture(1024, 1, 1, metal::TexFormat::RGBA8);
+		paletteSlot = (paletteSlot + 1) % kPaletteSlots;
+		if (paletteRing[paletteSlot] == nullptr)
+			paletteRing[paletteSlot] = metal::createTexture(1024, 1, 1, metal::TexFormat::RGBA8);
+		paletteTexture = paletteRing[paletteSlot];
 		metal::uploadTextureLevel(paletteTexture, 0, 1024, 1, palette32_ram, 1024 * 4);
 	}
 
@@ -660,7 +743,13 @@ private:
 	float aspectRatio = 4.f / 3.f;
 	bool renderLogged = false;
 	bool presentLogged = false;
-	bool rttWarned = false;
+	bool rttLogged = false;
+	static constexpr int kPaletteSlots = 4;
+	metal::Handle paletteRing[kPaletteSlots] = {};
+	int paletteSlot = 0;
+	metal::Handle rttBuffer = nullptr;
+	int rttBufferWidth = 0;
+	int rttBufferHeight = 0;
 };
 
 Renderer *rend_Metal() {

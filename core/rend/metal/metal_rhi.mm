@@ -8,6 +8,7 @@
 #include "metal_shaders.h"
 #include "log/Log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -26,8 +27,13 @@ struct State
 	id<MTLTexture> dummy = nil;				// 1x1 white, bound when a shader needs a texture and there is none
 	id<MTLTexture> gameColor = nil;
 	id<MTLTexture> gameDepth = nil;
+	id<MTLTexture> rttDepth = nil;
+	bool currentIsRtt = false;
+	int rttPasses = 0;
 	int gameWidth = 0;
 	int gameHeight = 0;
+	int targetWidth = 0;	// size of the current pass
+	int targetHeight = 0;
 	id<MTLCommandBuffer> commandBuffer = nil;
 	id<MTLRenderCommandEncoder> encoder = nil;
 	id<MTLBuffer> vertexBuffer = nil;
@@ -538,34 +544,103 @@ void releaseHandle(Handle handle)
 	object = nil;
 }
 
+static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width, int height, bool clear);
+
 bool beginGameFrame(int width, int height, bool clear)
 {
 	MetalContext *ctx = MetalContext::Instance();
 	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
 		return false;
 	endGameFrame();
-	g->frameStart = std::chrono::steady_clock::now();
-	flushMipmaps();
 	if (g->gameColor == nil || g->gameWidth != width || g->gameHeight != height)
 	{
 		if (!createGameTargets(width, height))
 			return false;
 		clear = true;
 	}
+	g->currentIsRtt = false;
+	return beginFrameInto(g->gameColor, g->gameDepth, width, height, clear);
+}
+
+Handle createRenderTexture(int width, int height)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr || width < 1 || height < 1)
+		return nullptr;
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			width:width height:height mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	td.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> texture = [ctx->getDevice() newTextureWithDescriptor:td];
+	if (texture == nil)
+		return nullptr;
+	return (Handle)CFBridgingRetain(texture);
+}
+
+bool beginTextureFrame(Handle target, int width, int height)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr || target == nullptr || width < 1 || height < 1)
+		return false;
+	endGameFrame();
+	if (g->rttDepth == nil || (int)g->rttDepth.width < width || (int)g->rttDepth.height < height)
+	{
+		const int w = g->rttDepth == nil ? width : std::max(width, (int)g->rttDepth.width);
+		const int h = g->rttDepth == nil ? height : std::max(height, (int)g->rttDepth.height);
+		MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kDepthStencilFormat
+				width:w height:h mipmapped:NO];
+		dd.usage = MTLTextureUsageRenderTarget;
+		dd.storageMode = MTLStorageModePrivate;
+		g->rttDepth = [ctx->getDevice() newTextureWithDescriptor:dd];
+		if (g->rttDepth == nil)
+			return false;
+	}
+	g->currentIsRtt = true;
+	return beginFrameInto((__bridge id<MTLTexture>)target, g->rttDepth, width, height, true);
+}
+
+bool readRenderTexture(Handle handle, int width, int height, void *dst)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	if (g == nullptr || ctx == nullptr || handle == nullptr || dst == nullptr)
+		return false;
+	endGameFrame();
+	id<MTLTexture> texture = (__bridge id<MTLTexture>)handle;
+	const NSUInteger bytesPerRow = (NSUInteger)width * 4;
+	id<MTLBuffer> buffer = [ctx->getDevice() newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared];
+	if (buffer == nil)
+		return false;
+	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
+	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+	[blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			   sourceSize:MTLSizeMake(width, height, 1) toBuffer:buffer destinationOffset:0
+	  destinationBytesPerRow:bytesPerRow destinationBytesPerImage:bytesPerRow * height];
+	[blit endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	memcpy(dst, buffer.contents, bytesPerRow * height);
+	return true;
+}
+
+static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width, int height, bool clear)
+{
+	MetalContext *ctx = MetalContext::Instance();
+	g->frameStart = std::chrono::steady_clock::now();
+	flushMipmaps();
 	g->commandBuffer = [ctx->getQueue() commandBuffer];
 	if (g->commandBuffer == nil)
 		return false;
 
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-	rp.colorAttachments[0].texture = g->gameColor;
+	rp.colorAttachments[0].texture = color;
 	rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
 	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-	rp.depthAttachment.texture = g->gameDepth;
+	rp.depthAttachment.texture = depth;
 	rp.depthAttachment.loadAction = MTLLoadActionClear;
 	rp.depthAttachment.storeAction = MTLStoreActionDontCare;
 	rp.depthAttachment.clearDepth = 0.0;
-	rp.stencilAttachment.texture = g->gameDepth;
+	rp.stencilAttachment.texture = depth;
 	rp.stencilAttachment.loadAction = MTLLoadActionClear;
 	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
 	rp.stencilAttachment.clearStencil = 0;
@@ -575,6 +650,8 @@ bool beginGameFrame(int width, int height, bool clear)
 		g->commandBuffer = nil;
 		return false;
 	}
+	g->targetWidth = width;
+	g->targetHeight = height;
 	MTLViewport viewport = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
 	[g->encoder setViewport:viewport];
 	[g->encoder setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
@@ -607,7 +684,9 @@ void endGameFrame()
 		[g->commandBuffer commit];
 		g->commandBuffer = nil;
 		g->encodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g->frameStart).count();
-		if (++g->frames >= kStatFrames)
+		if (g->currentIsRtt)
+			g->rttPasses++;
+		else if (++g->frames >= kStatFrames)
 		{
 			const auto now = std::chrono::steady_clock::now();
 			const double wallS = std::chrono::duration<double>(now - g->statStart).count();
@@ -616,11 +695,12 @@ void endGameFrame()
 			int presents = 0;
 			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			NOTICE_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, target %dx%d",
+			NOTICE_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, %d RTT passes, target %dx%d",
 					g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
 					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
 					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
-					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->gameWidth, g->gameHeight);
+					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->rttPasses, g->gameWidth, g->gameHeight);
+			g->rttPasses = 0;
 			g->frames = g->draws = g->textureUploads = g->mipmapTextures = g->newPipelines = 0;
 			g->encodeMs = g->processMs = g->presentMs = 0;
 			g->gpuMs = 0;
@@ -675,10 +755,10 @@ void setScissor(int x, int y, int width, int height)
 	// the scissor must stay inside the render target
 	if (x < 0) { width += x; x = 0; }
 	if (y < 0) { height += y; y = 0; }
-	if (x > g->gameWidth) x = g->gameWidth;
-	if (y > g->gameHeight) y = g->gameHeight;
-	if (width > g->gameWidth - x) width = g->gameWidth - x;
-	if (height > g->gameHeight - y) height = g->gameHeight - y;
+	if (x > g->targetWidth) x = g->targetWidth;
+	if (y > g->targetHeight) y = g->targetHeight;
+	if (width > g->targetWidth - x) width = g->targetWidth - x;
+	if (height > g->targetHeight - y) height = g->targetHeight - y;
 	if (width < 0) width = 0;
 	if (height < 0) height = 0;
 	[g->encoder setScissorRect:(MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height }];

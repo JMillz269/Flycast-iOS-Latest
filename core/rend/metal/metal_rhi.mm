@@ -245,7 +245,7 @@ M4_API static void m4Submit()
 }
 
 // Upload memory of the current submission
-static void *ringAlloc(size_t size, id<MTLBuffer>& buffer, NSUInteger& offset)
+static void *ringAlloc(size_t size, __strong id<MTLBuffer>& buffer, NSUInteger& offset)
 {
 	auto& m = g->m4;
 	NSUInteger aligned = (m.ringOffset + 255) & ~(NSUInteger)255;

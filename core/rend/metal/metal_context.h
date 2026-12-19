@@ -68,6 +68,13 @@ public:
 	void takeStats(double& drawableWaitMs, double& maxWaitMs, int& presents, double& wallMs);
 	int getHeight() const { return height; }
 
+	// Metal 4 game queue <-> classic present queue synchronisation.
+	// The next screen pass waits until the game queue has signalled gameEvent with value.
+	void setGameFrameSync(id<MTLSharedEvent> event, uint64_t value) { gameEvent = event; gameValue = value; }
+	// Signalled by the classic queue after each present; the game queue waits on it before reusing a frame slot
+	id<MTLSharedEvent> getPresentEvent();
+	uint64_t getPresentValue() const { return presentValue; }
+
 private:
 	explicit MetalContext(void *window);
 	void updateSize();

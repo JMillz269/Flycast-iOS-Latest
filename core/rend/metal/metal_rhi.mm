@@ -973,7 +973,7 @@ static void removeStaleCacheFiles()
 			[fm removeItemAtURL:[dir URLByAppendingPathComponent:name] error:nil];
 }
 
-constexpr int kMaxM4Archives = 4;
+constexpr int kMaxM4Archives = 16;
 
 static NSURL *m4ArchiveURL(int index) {
 	return cacheFileURL([NSString stringWithFormat:@"m4archive%d", index]);
@@ -1003,48 +1003,67 @@ M4_API static void m4OpenArchives()
 	g->m4.archives = archives;
 }
 
-// Saves what the Metal 4 compiler built since the last save. Each save is a new archive (every archive is
-// searched at startup); when all the slots are used, the next save replaces them with a single archive.
+// Saves what the Metal 4 compiler built since the last save, as a new archive (every archive is searched at
+// startup). An archive only holds the pipelines compiled in its session, not the ones found in older archives,
+// so archives can't be merged: when all the slots are used, the oldest one is replaced (its pipelines are
+// compiled again the next time they're needed, and saved again).
 M4_API static void m4SaveArchive()
 {
 	auto& m = g->m4;
 	if (!m.archiveDirty || m.archiveFailed)
 		return;
-	// Wait for the preload: the first save of a session then also covers the preloaded pipelines
+	// Wait for the preload, which compiles what the archives don't have
 	if (g->preloadGroup != nil && dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_NOW) != 0)
 		return;
-	const bool replaceAll = m.archiveURLs.size() >= (size_t)kMaxM4Archives;
-	int index = 0;
-	if (!replaceAll)
-		while (index < kMaxM4Archives && std::find_if(m.archiveURLs.begin(), m.archiveURLs.end(),
-				[&](NSURL *u) { return [u isEqual:m4ArchiveURL(index)]; }) != m.archiveURLs.end())
-			index++;
-	NSURL *url = replaceAll ? cacheFileURL(@"m4archive-new") : m4ArchiveURL(index);
+	NSFileManager *fm = [NSFileManager defaultManager];
+	int index = -1;
+	for (int i = 0; i < kMaxM4Archives && index < 0; i++)
+		if (std::find_if(m.archiveURLs.begin(), m.archiveURLs.end(), [&](NSURL *u) { return [u isEqual:m4ArchiveURL(i)]; })
+				== m.archiveURLs.end())
+			index = i;
+	if (index < 0)
+	{
+		// all slots used: replace the oldest archive
+		NSDate *oldest = nil;
+		size_t oldestPos = 0;
+		for (size_t i = 0; i < m.archiveURLs.size(); i++)
+		{
+			NSDate *date = [fm attributesOfItemAtPath:m.archiveURLs[i].path error:nil].fileModificationDate;
+			if (oldest == nil || (date != nil && [date compare:oldest] == NSOrderedAscending))
+			{
+				oldest = date;
+				oldestPos = i;
+			}
+		}
+		for (int i = 0; i < kMaxM4Archives; i++)
+			if ([m4ArchiveURL(i) isEqual:m.archiveURLs[oldestPos]])
+				index = i;
+		m.archiveURLs.erase(m.archiveURLs.begin() + oldestPos);
+		if (index < 0)
+			return;
+	}
+	NSURL *url = m4ArchiveURL(index);
 	if (url == nil)
 		return;
-	[[NSFileManager defaultManager] removeItemAtURL:url error:nil];	// a leftover of an interrupted save
+	[fm removeItemAtURL:url error:nil];
 	NSError *error = nil;
 	if (![(id<MTL4PipelineDataSetSerializer>)m.serializer serializeAsArchiveAndFlushToURL:url error:&error])
 	{
+		m.archiveDirty = false;
+		// The new variants were only blend modes of shaders already saved (specializations aren't archived:
+		// they cost no compilation), or pipelines that aren't archived
+		if (error != nil && [error.localizedDescription containsString:@"Nothing to serialize"])
+		{
+			DEBUG_LOG(RENDERER, "Metal: no newly compiled pipelines to save");
+			return;
+		}
 		WARN_LOG(RENDERER, "Metal: can't save the compiled pipelines, keeping only the variant list: %s",
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
 		m.archiveFailed = true;
 		return;
 	}
 	m.archiveDirty = false;
-	if (replaceAll)
-	{
-		NSFileManager *fm = [NSFileManager defaultManager];
-		for (NSURL *old : m.archiveURLs)
-			[fm removeItemAtURL:old error:nil];
-		m.archiveURLs.clear();
-		NSURL *first = m4ArchiveURL(0);
-		[fm removeItemAtURL:first error:nil];
-		if ([fm moveItemAtURL:url toURL:first error:nil])
-			m.archiveURLs.push_back(first);
-	}
-	else
-		m.archiveURLs.push_back(url);
+	m.archiveURLs.push_back(url);
 	DEBUG_LOG(RENDERER, "Metal: compiled pipelines saved (%d archives)", (int)m.archiveURLs.size());
 }
 

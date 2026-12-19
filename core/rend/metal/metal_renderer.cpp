@@ -238,7 +238,7 @@ public:
 			if (current.autosort)
 			{
 				if (!config::PerStripSorting)
-					drawSorted(previous.sorted_tr_count, current.sorted_tr_count);
+					drawSorted(previous.sorted_tr_count, current.sorted_tr_count, i + 1 < ctx->render_passes.size());
 				else
 					drawList(ListType_Translucent, true, ctx->global_param_tr, previous.tr_count, current.tr_count);
 			}
@@ -343,13 +343,25 @@ private:
 		metal::drawModVolFinal(1.f - FPU_SHAD_SCALE.scale_factor / 256.f);
 	}
 
-	void drawSorted(u32 first, u32 last)
+	void drawSorted(u32 first, u32 last, bool multipass)
 	{
 		const std::vector<SortedTriangle>& polys = rendContext->sortedTriangles;
 		for (u32 idx = first; idx < last; idx++)
 			drawPoly(ListType_Translucent, true, rendContext->global_param_tr[polys[idx].polyIndex],
 					polys[idx].first, polys[idx].count);
-		// TODO depth pass for multi-pass translucent depth mask (Cosmic Smash)
+		if (multipass && config::TranslucentPolygonDepthMask)
+		{
+			// Write to the depth buffer now. The next render pass might need it. (Cosmic Smash)
+			for (u32 idx = first; idx < last; idx++)
+			{
+				const SortedTriangle& param = polys[idx];
+				const PolyParam& polyParam = rendContext->global_param_tr[param.polyIndex];
+				if (polyParam.isp.ZWriteDis)
+					continue;
+				setTileClipScissor(polyParam.tileclip);
+				metal::drawDepthPass(polyParam.isp.CullMode, param.first, param.count);
+			}
+		}
 	}
 
 	void drawPoly(u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
@@ -448,6 +460,8 @@ private:
 			sd.clampV = tsp.ClampV;
 			sd.flipU = tsp.FlipU;
 			sd.flipV = tsp.FlipV;
+			if (sd.linear && listType != ListType_Punch_Through && config::AnisotropicFiltering > 1)
+				sd.anisotropy = config::AnisotropicFiltering;
 			const MetalTexture *tex = static_cast<const MetalTexture *>(poly.texture);
 			metal::bindTexture(tex != nullptr ? tex->getHandle() : nullptr, sd);
 		}
@@ -470,7 +484,14 @@ public:
 	bool Init() override
 	{
 		NOTICE_LOG(RENDERER, "MetalRenderer::Init");
-		return metal::init();
+		if (!metal::init())
+			return false;
+		instance = this;
+		metal::setLastFrameCallback([]() {
+			if (instance != nullptr && !instance->clearLastFrame)
+				instance->drawFrameQuad();
+		});
+		return true;
 	}
 
 	void Term() override
@@ -490,6 +511,8 @@ public:
 		rttBuffer = nullptr;
 		metal::releaseHandle(framebufferTexture);
 		framebufferTexture = nullptr;
+		metal::setLastFrameCallback(nullptr);
+		instance = nullptr;
 		metal::term();
 		rendContext = nullptr;
 	}
@@ -600,11 +623,9 @@ public:
 	}
 
 private:
-	bool doPresent()
+	// Draws the last frame (game or 2D framebuffer) into the drawable's current pass
+	bool drawFrameQuad()
 	{
-		if (!metal::beginScreenPass())
-			return false;
-
 		metal::Handle texture = nullptr;
 		bool haveContent = false;
 		float ar = 4.f / 3.f;
@@ -648,6 +669,14 @@ private:
 			metal::presentTexture(texture, dx, dy, width - dx * 2, height - dy * 2, quad,
 					config::Rotate90, !config::LinearInterpolation, false);
 		}
+		return haveContent;
+	}
+
+	bool doPresent()
+	{
+		if (!metal::beginScreenPass())
+			return false;
+		const bool haveContent = drawFrameQuad();
 		if (!presentLogged) {
 			NOTICE_LOG(RENDERER, "MetalRenderer: first frame presented (content %d)", (int)haveContent);
 			presentLogged = true;
@@ -753,6 +782,7 @@ private:
 	bool renderLogged = false;
 	bool presentLogged = false;
 	bool rttLogged = false;
+	static inline MetalRenderer *instance = nullptr;
 	static constexpr int kRingSlots = 4;
 	metal::Handle paletteRing[kRingSlots] = {};
 	int paletteSlot = 0;

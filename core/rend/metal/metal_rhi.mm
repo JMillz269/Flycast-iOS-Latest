@@ -44,6 +44,8 @@ struct State
 	id<MTLRenderPipelineState> modVolPipeline = nil;
 	id<MTLRenderPipelineState> modVolFinalPipeline = nil;
 	id<MTLDepthStencilState> modVolStates[5] = {};
+	id<MTLRenderPipelineState> depthPassPipeline = nil;
+	id<MTLDepthStencilState> depthPassState = nil;
 	bool modVolInit = false;
 	bool statePipelineOk = true;
 	bool triangleList = false;
@@ -219,8 +221,9 @@ id<MTLDepthStencilState> getDepthState(const DrawState& s)
 
 id<MTLSamplerState> getSampler(const SamplerDesc& sd)
 {
+	const int aniso = std::clamp(sd.anisotropy, 1, 16);
 	const uint32_t key = (uint32_t)sd.linear | ((uint32_t)sd.mipLinear << 1) | ((uint32_t)sd.clampU << 2)
-			| ((uint32_t)sd.clampV << 3) | ((uint32_t)sd.flipU << 4) | ((uint32_t)sd.flipV << 5);
+			| ((uint32_t)sd.clampV << 3) | ((uint32_t)sd.flipU << 4) | ((uint32_t)sd.flipV << 5) | ((uint32_t)aniso << 8);
 	auto it = g->samplers.find(key);
 	if (it != g->samplers.end())
 		return it->second;
@@ -232,6 +235,7 @@ id<MTLSamplerState> getSampler(const SamplerDesc& sd)
 			: sd.flipU ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
 	d.tAddressMode = sd.clampV ? MTLSamplerAddressModeClampToEdge
 			: sd.flipV ? MTLSamplerAddressModeMirrorRepeat : MTLSamplerAddressModeRepeat;
+	d.maxAnisotropy = aniso;
 	id<MTLSamplerState> state = [MetalContext::Instance()->getDevice() newSamplerStateWithDescriptor:d];
 	g->samplers[key] = state;
 	return state;
@@ -293,8 +297,10 @@ bool createGameTargets(int width, int height)
 	return true;
 }
 
-id<MTLRenderPipelineState> makeModVolPipeline(bool final)
+// kind: 0 = volume (stencil only), 1 = final (darken), 2 = depth pass (main vertices, depth only)
+id<MTLRenderPipelineState> makeModVolPipeline(int kind)
 {
+	const bool final = kind == 1;
 	NSError *error = nil;
 	id<MTLFunction> vs = [g->library newFunctionWithName:@"modVolVertex"];
 	id<MTLFunction> fs = [g->library newFunctionWithName:@"modVolFragment"];
@@ -303,7 +309,7 @@ id<MTLRenderPipelineState> makeModVolPipeline(bool final)
 	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
 	d.vertexFunction = vs;
 	d.fragmentFunction = fs;
-	d.vertexDescriptor = final ? g->modVolFinalDescriptor : g->modVolDescriptor;
+	d.vertexDescriptor = kind != 0 ? g->modVolFinalDescriptor : g->modVolDescriptor;
 	d.depthAttachmentPixelFormat = kDepthStencilFormat;
 	d.stencilAttachmentPixelFormat = kDepthStencilFormat;
 	MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
@@ -406,8 +412,13 @@ bool initModVols()
 	fd.layouts[0].stride = kVertexStride;
 	fd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
 	g->modVolFinalDescriptor = fd;
-	g->modVolPipeline = makeModVolPipeline(false);
-	g->modVolFinalPipeline = makeModVolPipeline(true);
+	g->modVolPipeline = makeModVolPipeline(0);
+	g->modVolFinalPipeline = makeModVolPipeline(1);
+	g->depthPassPipeline = makeModVolPipeline(2);
+	MTLDepthStencilDescriptor *dp = [MTLDepthStencilDescriptor new];
+	dp.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+	dp.depthWriteEnabled = YES;
+	g->depthPassState = [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dp];
 	for (int i = 0; i < 5; i++)
 		g->modVolStates[i] = makeModVolState(i);
 	if (g->modVolPipeline != nil && g->modVolFinalPipeline != nil)
@@ -697,7 +708,7 @@ void endGameFrame()
 			int presents = 0;
 			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			NOTICE_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, %d RTT passes, target %dx%d",
+			INFO_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, %d RTT passes, target %dx%d",
 					g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
 					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
 					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
@@ -843,6 +854,39 @@ void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t 
 	g->statePipelineOk = false;	// the next polygon must set its own pipeline
 	g->draws++;
 	[g->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:firstTriangle * 3 vertexCount:triangleCount * 3];
+}
+
+void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount)
+{
+	if (!gameFrameActive() || g->indexBuffer == nil || g->vertexBuffer == nil || indexCount == 0 || !initModVols()
+			|| g->depthPassPipeline == nil)
+		return;
+	if ((size_t)(firstIndex + indexCount) * 4 > g->indexBuffer.length)
+		return;
+	[g->encoder setRenderPipelineState:g->depthPassPipeline];
+	[g->encoder setDepthStencilState:g->depthPassState];
+	[g->encoder setCullMode:cullMode == 3 ? MTLCullModeBack : cullMode == 2 ? MTLCullModeFront : MTLCullModeNone];
+	const float unused = 0.f;
+	[g->encoder setFragmentBytes:&unused length:sizeof(unused) atIndex:3];
+	g->statePipelineOk = false;
+	g->draws++;
+	[g->encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+						   indexCount:indexCount
+							indexType:MTLIndexTypeUInt32
+						  indexBuffer:g->indexBuffer
+					indexBufferOffset:(NSUInteger)firstIndex * 4];
+}
+
+static void (*lastFrameCallback)() = nullptr;
+
+void setLastFrameCallback(void (*callback)()) {
+	lastFrameCallback = callback;
+}
+
+void drawLastFrame()
+{
+	if (lastFrameCallback != nullptr && g != nullptr)
+		lastFrameCallback();
 }
 
 void drawModVolFinal(float shadowAlpha)

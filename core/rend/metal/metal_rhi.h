@@ -84,6 +84,7 @@ struct SamplerDesc
 	bool clampV = false;
 	bool flipU = false;
 	bool flipV = false;
+	int anisotropy = 1;	// 1 = off
 };
 
 bool init();
@@ -123,8 +124,14 @@ void drawIndexed(uint32_t firstIndex, uint32_t indexCount);
 enum class ModVolMode { Xor, Or, Inclusion, Exclusion };
 void uploadModVolGeometry(const void *triangles, size_t bytes);
 void drawModVol(ModVolMode mode, int cullMode, uint32_t firstTriangle, uint32_t triangleCount);
+// Writes the depth of translucent triangles (no colour), for multi-pass frames (Cosmic Smash)
+void drawDepthPass(int cullMode, uint32_t firstIndex, uint32_t indexCount);
 // Darkens the pixels left inside the volumes: draws indices [0, 4) of the main geometry (the background quad)
 void drawModVolFinal(float shadowAlpha);
+
+// Called by the ImGui driver when the menu is open, to draw the last emulated frame behind it
+void setLastFrameCallback(void (*callback)());
+void drawLastFrame();
 
 // Start (or continue) the drawable's render pass, clearing it to black. false if no drawable is available.
 bool beginScreenPass();

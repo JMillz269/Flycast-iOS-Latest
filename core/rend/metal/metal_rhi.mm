@@ -655,8 +655,10 @@ static bool beginFrameInto(id<MTLTexture> color, id<MTLTexture> depth, int width
 	MTLViewport viewport = { 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 };
 	[g->encoder setViewport:viewport];
 	[g->encoder setScissorRect:(MTLScissorRect){ 0, 0, (NSUInteger)width, (NSUInteger)height }];
-	// Vulkan counter-clockwise front faces become clockwise once y is flipped to Metal's convention
-	[g->encoder setFrontFacingWinding:MTLWindingClockwise];
+	// Same as the Vulkan renderer (counter-clockwise). The vertex shader's y flip only compensates for
+	// Metal's y-up NDC: the triangles end up at the same window positions, and both APIs determine the
+	// winding in window coordinates.
+	[g->encoder setFrontFacingWinding:MTLWindingCounterClockwise];
 	[g->encoder setFragmentTexture:g->dummy atIndex:0];
 	[g->encoder setFragmentSamplerState:getSampler(SamplerDesc()) atIndex:0];
 	g->statePipelineOk = true;

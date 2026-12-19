@@ -536,7 +536,11 @@ public:
 		const auto processStart = std::chrono::steady_clock::now();
 		rendContext = &ctx->rend;
 		if (!ctx->rend.isRTT)
-			clearLastFrame = false;
+		{
+			framebufferRendered = false;
+			if (!config::EmulateFramebuffer)
+				clearLastFrame = false;
+		}
 		if (resetTextureCache) {
 			textureCache.Clear();
 			resetTextureCache = false;
@@ -560,6 +564,12 @@ public:
 		}
 		if (!drawer.draw(rendContext, fogTexture, paletteTexture))
 			return false;
+		if (config::EmulateFramebuffer)
+		{
+			// The frame goes to emulated VRAM; it's displayed later through RenderFramebuffer
+			writeFramebuffer();
+			return true;
+		}
 		frameRendered = true;
 		frameWidth = rendContext->framebufferWidth;
 		frameHeight = rendContext->framebufferHeight;
@@ -631,7 +641,7 @@ private:
 		float ar = 4.f / 3.f;
 		int texWidth = 640;
 		int texHeight = 480;
-		if (framebufferRendered)
+		if (framebufferRendered || config::EmulateFramebuffer)
 		{
 			texture = framebufferTexture;
 			haveContent = texture != nullptr;
@@ -684,6 +694,73 @@ private:
 		gui_draw_osd();
 		imguiDriver->renderDrawData(ImGui::GetDrawData(), false);
 		return true;
+	}
+
+	// Full framebuffer emulation: read the native-resolution frame back, scale it like the PVR scaler
+	// and write it to VRAM in the frame buffer pixel format (Vulkan: BaseDrawer::scaleAndWriteFramebuffer)
+	void writeFramebuffer()
+	{
+		const int width = rendContext->globClip.x;
+		const int height = rendContext->globClip.y;
+		if (width <= 0 || height <= 0)
+			return;
+		glm::ivec2 scaledSize;
+		Rect finalClip;
+		getWriteFBToVramParams(*rendContext, scaledSize, finalClip);
+
+		PixelBuffer<u32> frame;
+		frame.init(width, height);
+		if (!metal::readRenderTexture(nullptr, width, height, frame.data()))
+			return;
+		if (!fbWriteLogged) {
+			NOTICE_LOG(RENDERER, "Metal: framebuffer emulation, writing %d x %d (scaled %d x %d) to VRAM @ %06x",
+					width, height, scaledSize.x, scaledSize.y, rendContext->fb_W_SOF1 & VRAM_MASK);
+			fbWriteLogged = true;
+		}
+		if (scaledSize.x > 0 && scaledSize.y > 0 && (scaledSize.x != width || scaledSize.y != height))
+		{
+			PixelBuffer<u32> scaled;
+			scaled.init(scaledSize.x, scaledSize.y);
+			scaleBilinear(frame.data(), width, height, scaled.data(), scaledSize.x, scaledSize.y);
+			WriteFramebuffer(scaledSize.x, scaledSize.y, (u8 *)scaled.data(), rendContext->fb_W_SOF1 & VRAM_MASK,
+					rendContext->fb_W_CTRL, rendContext->fb_W_LINESTRIDE * 8, finalClip);
+		}
+		else
+		{
+			WriteFramebuffer(width, height, (u8 *)frame.data(), rendContext->fb_W_SOF1 & VRAM_MASK,
+					rendContext->fb_W_CTRL, rendContext->fb_W_LINESTRIDE * 8, finalClip);
+		}
+	}
+
+	static void scaleBilinear(const u32 *src, int sw, int sh, u32 *dst, int dw, int dh)
+	{
+		const float sx = (float)sw / dw;
+		const float sy = (float)sh / dh;
+		for (int y = 0; y < dh; y++)
+		{
+			const float fy = std::max(0.f, (y + 0.5f) * sy - 0.5f);
+			const int y0 = std::min((int)fy, sh - 1);
+			const int y1 = std::min(y0 + 1, sh - 1);
+			const float wy = fy - y0;
+			for (int x = 0; x < dw; x++)
+			{
+				const float fx = std::max(0.f, (x + 0.5f) * sx - 0.5f);
+				const int x0 = std::min((int)fx, sw - 1);
+				const int x1 = std::min(x0 + 1, sw - 1);
+				const float wx = fx - x0;
+				const u8 *p00 = (const u8 *)&src[y0 * sw + x0];
+				const u8 *p01 = (const u8 *)&src[y0 * sw + x1];
+				const u8 *p10 = (const u8 *)&src[y1 * sw + x0];
+				const u8 *p11 = (const u8 *)&src[y1 * sw + x1];
+				u8 *out = (u8 *)&dst[y * dw + x];
+				for (int c = 0; c < 4; c++)
+				{
+					const float top = p00[c] + (p01[c] - p00[c]) * wx;
+					const float bottom = p10[c] + (p11[c] - p10[c]) * wx;
+					out[c] = (u8)(top + (bottom - top) * wy + 0.5f);
+				}
+			}
+		}
 	}
 
 	// Same flow as the Vulkan renderer's TextureDrawer
@@ -782,6 +859,7 @@ private:
 	bool renderLogged = false;
 	bool presentLogged = false;
 	bool rttLogged = false;
+	bool fbWriteLogged = false;
 	static inline MetalRenderer *instance = nullptr;
 	static constexpr int kRingSlots = 4;
 	metal::Handle paletteRing[kRingSlots] = {};

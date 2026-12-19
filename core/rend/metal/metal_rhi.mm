@@ -613,10 +613,12 @@ bool beginTextureFrame(Handle target, int width, int height)
 bool readRenderTexture(Handle handle, int width, int height, void *dst)
 {
 	MetalContext *ctx = MetalContext::Instance();
-	if (g == nullptr || ctx == nullptr || handle == nullptr || dst == nullptr)
+	if (g == nullptr || ctx == nullptr || dst == nullptr)
 		return false;
 	endGameFrame();
-	id<MTLTexture> texture = (__bridge id<MTLTexture>)handle;
+	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle : g->gameColor;
+	if (texture == nil || width < 1 || height < 1 || width > (int)texture.width || height > (int)texture.height)
+		return false;
 	const NSUInteger bytesPerRow = (NSUInteger)width * 4;
 	id<MTLBuffer> buffer = [ctx->getDevice() newBufferWithLength:bytesPerRow * height options:MTLResourceStorageModeShared];
 	if (buffer == nil)

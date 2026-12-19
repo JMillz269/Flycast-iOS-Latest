@@ -108,7 +108,8 @@ bool gameFrameActive();
 // Render to texture: a colour texture that can be rendered to and sampled (RGBA8)
 Handle createRenderTexture(int width, int height);
 bool beginTextureFrame(Handle target, int width, int height);	// always clears; end with endGameFrame()
-// Copies a render texture to CPU memory (RGBA8, tightly packed). Waits for the GPU.
+// Copies the top-left width x height pixels of a render texture (or of the game render target if null)
+// to CPU memory (RGBA8, tightly packed). Waits for the GPU.
 bool readRenderTexture(Handle texture, int width, int height, void *dst);
 bool hasGameTarget();
 

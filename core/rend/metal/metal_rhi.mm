@@ -88,6 +88,7 @@ struct State
 	NSURL *keysURL = nil;
 	std::unordered_set<uint64_t> savedKeys;
 	std::vector<uint64_t> newKeys;
+	bool archiveDirty = false;
 	dispatch_group_t preloadGroup = nil;
 	std::atomic<bool> stopPreload{false};
 	double compileMs = 0;
@@ -368,15 +369,22 @@ static void preloadPipelines()
 }
 
 // Writes new pipelines to disk. Called regularly from the render thread.
+// The list of variants is what the preload needs, so it's saved even if the compiled-code archive can't be.
 static void savePipelineCache()
 {
-	if (g->archive == nil || g->newKeys.empty() || g->archiveURL == nil)
+	if (g->newKeys.empty() || g->keysURL == nil)
 		return;
-	NSError *error = nil;
-	if (![g->archive serializeToURL:g->archiveURL error:&error])
+	if (g->archive != nil && g->archiveDirty && g->archiveURL != nil)
 	{
-		WARN_LOG(RENDERER, "Metal: can't save the pipeline cache: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
-		return;
+		NSError *error = nil;
+		if (![g->archive serializeToURL:g->archiveURL error:&error])
+		{
+			// One pipeline the archiver can't handle makes the whole save fail: stop using the archive this session
+			WARN_LOG(RENDERER, "Metal: can't save the compiled pipeline cache, keeping only the variant list: %s",
+					error != nil ? [[error localizedDescription] UTF8String] : "?");
+			g->archive = nil;
+		}
+		g->archiveDirty = false;
 	}
 	g->savedKeys.insert(g->newKeys.begin(), g->newKeys.end());
 	g->newKeys.clear();
@@ -404,12 +412,17 @@ id<MTLRenderPipelineState> getPipeline(const DrawState& s)
 	if (pipeline == nil)
 		ERROR_LOG(RENDERER, "Metal: pipeline creation failed (key %llx): %s", (unsigned long long)key,
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
-	else if (g->archive != nil && g->savedKeys.count(key) == 0)
+	else if (g->savedKeys.count(key) == 0)
 	{
-		// keep the compiled code for the next sessions
-		NSError *archiveError = nil;
-		if ([g->archive addRenderPipelineFunctionsWithDescriptor:d error:&archiveError])
-			g->newKeys.push_back(key);
+		g->newKeys.push_back(key);
+		// Keep the compiled code for the next sessions. Not for the per-pixel depth and append pipelines:
+		// they write no colour and the Metal archiver rejects them ("expecting 'fragment' stage").
+		if (g->archive != nil && s.oitPass != 0 && s.oitPass != 2)
+		{
+			NSError *archiveError = nil;
+			if ([g->archive addRenderPipelineFunctionsWithDescriptor:d error:&archiveError])
+				g->archiveDirty = true;
+		}
 	}
 	g->compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 	{

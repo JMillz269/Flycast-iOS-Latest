@@ -175,6 +175,7 @@ struct State
 	// frame pacing: hitches (a frame that took more than 2.5 display refreshes) and the device's thermal state
 	std::chrono::steady_clock::time_point lastFrameEnd;
 	double maxFrameGapMs = 0;
+	double prevFrameGapMs = 0;
 	int hitches = 0;
 	int thermalState = 0;	// NSProcessInfoThermalState
 };
@@ -2061,8 +2062,10 @@ void endGameFrame()
 				if (gap < 2000.0)	// longer: the game was paused or the menu open
 				{
 					g->maxFrameGapMs = std::max(g->maxFrameGapMs, gap);
-					if (gap > 42.0)
+					// a frame much longer than the previous one (a game running at 30 fps isn't hitching)
+					if (gap > 42.0 && gap > 1.9 * g->prevFrameGapMs)
 						g->hitches++;
+					g->prevFrameGapMs = gap;
 				}
 			}
 			g->lastFrameEnd = end;

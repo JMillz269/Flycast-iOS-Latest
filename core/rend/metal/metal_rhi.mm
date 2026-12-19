@@ -124,6 +124,7 @@ struct State
 		std::vector<NSURL *> archiveURLs;
 		bool archiveDirty = false;
 		bool archiveFailed = false;
+		std::chrono::steady_clock::time_point lastSave = std::chrono::steady_clock::now();
 	} m4;
 	// Unspecialized pipelines (Metal 4): one per shader variant, specialized for each blend mode
 	std::unordered_map<uint64_t, id<MTLRenderPipelineState>> unspecialized;
@@ -1029,11 +1030,16 @@ M4_API static void m4OpenArchives()
 // startup). An archive only holds the pipelines compiled in its session, not the ones found in older archives,
 // so archives can't be merged: when all the slots are used, the oldest one is replaced (its pipelines are
 // compiled again the next time they're needed, and saved again).
-M4_API static void m4SaveArchive()
+// final: the session ends. Otherwise only saved every 10 minutes: each save is a new archive file.
+M4_API static void m4SaveArchive(bool final)
 {
 	auto& m = g->m4;
 	if (!m.archiveDirty || m.archiveFailed)
 		return;
+	const auto now = std::chrono::steady_clock::now();
+	if (!final && now - m.lastSave < std::chrono::minutes(10))
+		return;
+	m.lastSave = now;
 	// Wait for the preload, which compiles what the archives don't have
 	if (g->preloadGroup != nil && dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_NOW) != 0)
 		return;
@@ -1171,12 +1177,12 @@ static void preloadPipelines()
 
 // Writes new pipelines to disk. Called regularly from the render thread.
 // The list of variants is what the preload needs, so it's saved even if the compiled code can't be.
-static void savePipelineCache()
+static void savePipelineCache(bool final = false)
 {
 	if (g->useM4)
 	{
 		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
-			m4SaveArchive();
+			m4SaveArchive(final);
 	}
 	if (g->newKeys.empty() || g->keysURL == nil)
 		return;
@@ -1669,7 +1675,7 @@ void term()
 	g->stopPreload = true;
 	if (g->preloadGroup != nil)
 		dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_FOREVER);	// the loop stops at the next pipeline
-	savePipelineCache();
+	savePipelineCache(true);
 	delete g;
 	g = nullptr;
 }

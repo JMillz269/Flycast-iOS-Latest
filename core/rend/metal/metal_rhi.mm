@@ -12,7 +12,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace metal
@@ -80,6 +82,15 @@ struct State
 	bool statePipelineOk = true;
 	bool triangleList = false;
 	std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines;
+	std::mutex pipelineMutex;	// pipelines is also filled by the preload thread
+	id<MTLBinaryArchive> archive = nil;
+	NSURL *archiveURL = nil;
+	NSURL *keysURL = nil;
+	std::unordered_set<uint64_t> savedKeys;
+	std::vector<uint64_t> newKeys;
+	dispatch_group_t preloadGroup = nil;
+	std::atomic<bool> stopPreload{false};
+	double compileMs = 0;
 	std::unordered_map<uint32_t, id<MTLDepthStencilState>> depthStates;
 	std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> quadPipelines;
@@ -170,13 +181,34 @@ uint64_t pipelineKey(const DrawState& s)
 	return k;
 }
 
-id<MTLRenderPipelineState> getPipeline(const DrawState& s)
+DrawState stateFromKey(uint64_t k)
 {
-	const uint64_t key = pipelineKey(s);
-	auto it = g->pipelines.find(key);
-	if (it != g->pipelines.end())
-		return it->second;
+	DrawState s;
+	s.gouraud = (k >> 0) & 1;
+	s.alphaTest = (k >> 1) & 1;
+	s.insideClip = (k >> 2) & 1;
+	s.useAlpha = (k >> 3) & 1;
+	s.texture = (k >> 4) & 1;
+	s.ignoreTexAlpha = (k >> 5) & 1;
+	s.offset = (k >> 6) & 1;
+	s.bumpmap = (k >> 7) & 1;
+	s.clamping = (k >> 8) & 1;
+	s.trilinear = (k >> 9) & 1;
+	s.dithering = (k >> 10) & 1;
+	s.shaderInstr = (k >> 11) & 3;
+	s.fog = (k >> 13) & 3;
+	s.palette = (k >> 15) & 3;
+	s.srcBlend = (k >> 17) & 7;
+	s.dstBlend = (k >> 20) & 7;
+	s.oitPass = (int)((k >> 23) & 3) - 1;
+	s.shadowed = (k >> 25) & 1;
+	s.area1 = (k >> 26) & 1;
+	s.depthWrite = (k >> 27) & 1;
+	return s;
+}
 
+MTLRenderPipelineDescriptor *makePipelineDescriptor(const DrawState& s, NSError **error)
+{
 	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
 	setBool(cv, s.gouraud, 0);
 	setBool(cv, s.alphaTest, 1);
@@ -196,59 +228,194 @@ id<MTLRenderPipelineState> getPipeline(const DrawState& s)
 
 	NSString *vsName = s.oitPass == 2 ? @"oitVertex" : @"mainVertex";
 	NSString *fsName = s.oitPass < 0 ? @"mainFragment" : s.oitPass == 2 ? @"oitAppendFragment" : @"oitOpaqueFragment";
-	NSError *error = nil;
-	id<MTLFunction> vs = [g->library newFunctionWithName:vsName constantValues:cv error:&error];
-	id<MTLFunction> fs = nil;
-	if (vs != nil)
-		fs = [g->library newFunctionWithName:fsName constantValues:cv error:&error];
-	id<MTLRenderPipelineState> pipeline = nil;
-	if (vs != nil && fs != nil)
+	id<MTLFunction> vs = [g->library newFunctionWithName:vsName constantValues:cv error:error];
+	if (vs == nil)
+		return nil;
+	id<MTLFunction> fs = [g->library newFunctionWithName:fsName constantValues:cv error:error];
+	if (fs == nil)
+		return nil;
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = vs;
+	d.fragmentFunction = fs;
+	d.vertexDescriptor = s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
+	if (s.oitPass == 2)
 	{
-		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-		d.vertexFunction = vs;
-		d.fragmentFunction = fs;
-		d.vertexDescriptor = s.area1 ? g->vertexDescriptor1 : g->vertexDescriptor;
-		if (s.oitPass == 2)
+		// attachment-less pass: the fragments only go to the per-pixel lists
+		d.rasterSampleCount = 1;
+	}
+	else
+	{
+		d.depthAttachmentPixelFormat = kDepthStencilFormat;
+		d.stencilAttachmentPixelFormat = kDepthStencilFormat;
+		MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
+		ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+		if (s.oitPass == 0)
 		{
-			// attachment-less pass: the fragments only go to the per-pixel lists
-			d.rasterSampleCount = 1;
+			ca.blendingEnabled = NO;
+			ca.writeMask = MTLColorWriteMaskNone;
 		}
 		else
 		{
-			d.depthAttachmentPixelFormat = kDepthStencilFormat;
-			d.stencilAttachmentPixelFormat = kDepthStencilFormat;
-			MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
-			ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
-			if (s.oitPass == 0)
+			ca.blendingEnabled = YES;
+			ca.sourceRGBBlendFactor = blendFactor(s.srcBlend, true);
+			ca.destinationRGBBlendFactor = blendFactor(s.dstBlend, false);
+			ca.rgbBlendOperation = MTLBlendOperationAdd;
+			ca.sourceAlphaBlendFactor = blendFactor(s.srcBlend, true);
+			ca.destinationAlphaBlendFactor = blendFactor(s.dstBlend, false);
+			ca.alphaBlendOperation = MTLBlendOperationAdd;
+			ca.writeMask = MTLColorWriteMaskAll;
+		}
+		if (s.oitPass >= 0)
+		{
+			// copy of the depth, for the manual depth test of the translucent fragments
+			d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+			d.colorAttachments[1].blendingEnabled = NO;
+			d.colorAttachments[1].writeMask = s.depthWrite ? MTLColorWriteMaskRed : MTLColorWriteMaskNone;
+		}
+	}
+	if (g->archive != nil)
+		d.binaryArchives = @[ g->archive ];
+	return d;
+}
+
+// ---- Pipeline cache ----
+// Every pipeline variant a game needed is remembered (its key) and its compiled GPU code is kept in a
+// Metal binary archive on disk. At startup the known variants are re-created in the background from the
+// archive, so the first time an effect shows up in a session no longer stalls the frame.
+
+static NSURL *cacheFileURL(NSString *suffix)
+{
+	NSURL *dir = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+	if (dir == nil)
+		return nil;
+	// The file names depend on the shader source so that a new build doesn't reuse stale code
+	const std::string source(kMetalShaderSource);
+	const size_t hash = std::hash<std::string>()(source) ^ ((size_t)g->perPixelLayers << 1);
+	NSString *name = [NSString stringWithFormat:@"flycast-metal-%016zx.%@", hash, suffix];
+	return [dir URLByAppendingPathComponent:name];
+}
+
+static void openPipelineCache()
+{
+	g->archiveURL = cacheFileURL(@"binarchive");
+	g->keysURL = cacheFileURL(@"keys");
+	if (g->archiveURL == nil || g->keysURL == nil)
+		return;
+	id<MTLDevice> device = MetalContext::Instance()->getDevice();
+	MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+	NSError *error = nil;
+	if ([[NSFileManager defaultManager] fileExistsAtPath:g->archiveURL.path])
+	{
+		ad.url = g->archiveURL;
+		g->archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+		if (g->archive == nil)
+			WARN_LOG(RENDERER, "Metal: pipeline cache unreadable, starting a new one: %s",
+					error != nil ? [[error localizedDescription] UTF8String] : "?");
+	}
+	if (g->archive == nil)
+	{
+		ad.url = nil;
+		g->archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+		g->savedKeys.clear();
+		return;
+	}
+	NSData *data = [NSData dataWithContentsOfURL:g->keysURL];
+	if (data != nil)
+	{
+		const uint64_t *keys = (const uint64_t *)data.bytes;
+		const size_t count = data.length / sizeof(uint64_t);
+		g->savedKeys.insert(keys, keys + count);
+	}
+}
+
+// Re-creates the known pipelines on a background queue
+static void preloadPipelines()
+{
+	if (g->savedKeys.empty())
+		return;
+	std::vector<uint64_t> keys(g->savedKeys.begin(), g->savedKeys.end());
+	State *state = g;
+	state->preloadGroup = dispatch_group_create();
+	dispatch_group_async(state->preloadGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		const auto start = std::chrono::steady_clock::now();
+		int created = 0;
+		for (uint64_t key : keys)
+		{
+			if (state->stopPreload)
+				break;
 			{
-				ca.blendingEnabled = NO;
-				ca.writeMask = MTLColorWriteMaskNone;
+				std::lock_guard<std::mutex> lock(state->pipelineMutex);
+				if (state->pipelines.count(key) != 0)
+					continue;
 			}
-			else
-			{
-				ca.blendingEnabled = YES;
-				ca.sourceRGBBlendFactor = blendFactor(s.srcBlend, true);
-				ca.destinationRGBBlendFactor = blendFactor(s.dstBlend, false);
-				ca.rgbBlendOperation = MTLBlendOperationAdd;
-				ca.sourceAlphaBlendFactor = blendFactor(s.srcBlend, true);
-				ca.destinationAlphaBlendFactor = blendFactor(s.dstBlend, false);
-				ca.alphaBlendOperation = MTLBlendOperationAdd;
-				ca.writeMask = MTLColorWriteMaskAll;
-			}
-			if (s.oitPass >= 0)
-			{
-				// copy of the depth, for the manual depth test of the translucent fragments
-				d.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
-				d.colorAttachments[1].blendingEnabled = NO;
-				d.colorAttachments[1].writeMask = s.depthWrite ? MTLColorWriteMaskRed : MTLColorWriteMaskNone;
+			@autoreleasepool {
+				NSError *error = nil;
+				MTLRenderPipelineDescriptor *d = makePipelineDescriptor(stateFromKey(key), &error);
+				id<MTLRenderPipelineState> pipeline = d != nil
+						? [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error] : nil;
+				if (pipeline != nil)
+				{
+					std::lock_guard<std::mutex> lock(state->pipelineMutex);
+					if (state->pipelines.count(key) == 0)
+						state->pipelines[key] = pipeline;
+					created++;
+				}
 			}
 		}
-		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
+		NOTICE_LOG(RENDERER, "Metal: pipeline cache: %d of %d pipelines preloaded in %.0f ms", created, (int)keys.size(),
+				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+	});
+}
+
+// Writes new pipelines to disk. Called regularly from the render thread.
+static void savePipelineCache()
+{
+	if (g->archive == nil || g->newKeys.empty() || g->archiveURL == nil)
+		return;
+	NSError *error = nil;
+	if (![g->archive serializeToURL:g->archiveURL error:&error])
+	{
+		WARN_LOG(RENDERER, "Metal: can't save the pipeline cache: %s", error != nil ? [[error localizedDescription] UTF8String] : "?");
+		return;
 	}
+	g->savedKeys.insert(g->newKeys.begin(), g->newKeys.end());
+	g->newKeys.clear();
+	std::vector<uint64_t> keys(g->savedKeys.begin(), g->savedKeys.end());
+	NSData *data = [NSData dataWithBytes:keys.data() length:keys.size() * sizeof(uint64_t)];
+	[data writeToURL:g->keysURL atomically:YES];
+	DEBUG_LOG(RENDERER, "Metal: pipeline cache saved, %d pipelines", (int)keys.size());
+}
+
+id<MTLRenderPipelineState> getPipeline(const DrawState& s)
+{
+	const uint64_t key = pipelineKey(s);
+	{
+		std::lock_guard<std::mutex> lock(g->pipelineMutex);
+		auto it = g->pipelines.find(key);
+		if (it != g->pipelines.end())
+			return it->second;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	NSError *error = nil;
+	MTLRenderPipelineDescriptor *d = makePipelineDescriptor(s, &error);
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (d != nil)
+		pipeline = [MetalContext::Instance()->getDevice() newRenderPipelineStateWithDescriptor:d error:&error];
 	if (pipeline == nil)
 		ERROR_LOG(RENDERER, "Metal: pipeline creation failed (key %llx): %s", (unsigned long long)key,
 				error != nil ? [[error localizedDescription] UTF8String] : "?");
-	g->pipelines[key] = pipeline;
+	else if (g->archive != nil && g->savedKeys.count(key) == 0)
+	{
+		// keep the compiled code for the next sessions
+		NSError *archiveError = nil;
+		if ([g->archive addRenderPipelineFunctionsWithDescriptor:d error:&archiveError])
+			g->newKeys.push_back(key);
+	}
+	g->compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	{
+		std::lock_guard<std::mutex> lock(g->pipelineMutex);
+		g->pipelines[key] = pipeline;
+	}
 	g->newPipelines++;
 	return pipeline;
 }
@@ -568,6 +735,8 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	[g->dummy replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&white bytesPerRow:4];
 
 	NOTICE_LOG(RENDERER, "Metal: MSL library compiled");
+	openPipelineCache();
+	preloadPipelines();
 	return true;
 }
 
@@ -576,6 +745,10 @@ void term()
 	if (g == nullptr)
 		return;
 	endGameFrame();
+	g->stopPreload = true;
+	if (g->preloadGroup != nil)
+		dispatch_group_wait(g->preloadGroup, DISPATCH_TIME_FOREVER);	// the loop stops at the next pipeline
+	savePipelineCache();
 	delete g;
 	g = nullptr;
 }
@@ -804,11 +977,13 @@ void endGameFrame()
 			int presents = 0;
 			MetalContext::Instance()->takeStats(waitMs, maxWaitMs, presents, presentWallMs);
 			const int gf = g->gpuFrames.load() > 0 ? g->gpuFrames.load() : 1;
-			INFO_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines, %d RTT passes, target %dx%d",
+			INFO_LOG(RENDERER, "Metal perf: %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d",
 					g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
 					g->processMs / g->frames, g->encodeMs / g->frames, g->presentMs / g->frames,
 					presents > 0 ? waitMs / presents : 0.0, maxWaitMs, g->gpuMs.load() / gf,
-					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->rttPasses, g->gameWidth, g->gameHeight);
+					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight);
+			g->compileMs = 0;
+			savePipelineCache();
 			g->rttPasses = 0;
 			g->frames = g->draws = g->textureUploads = g->mipmapTextures = g->newPipelines = 0;
 			g->encodeMs = g->processMs = g->presentMs = 0;

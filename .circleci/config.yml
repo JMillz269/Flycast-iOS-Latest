@@ -53,8 +53,17 @@ jobs:
       - run:
           name: Install build tools
           command: |
-            brew list ldid >/dev/null 2>&1 || brew install ldid
-            brew list cmake >/dev/null 2>&1 || brew install cmake
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+            # The Xcode 26 image already has ca-certificates installed but not linked the way brew expects:
+            # linking it again fails the ldid install. Relink it and retry once.
+            install_tool() {
+              brew list "$1" >/dev/null 2>&1 && return 0
+              brew install "$1" && return 0
+              brew link --overwrite ca-certificates || true
+              brew install "$1"
+            }
+            install_tool ldid
+            command -v cmake >/dev/null 2>&1 || install_tool cmake
             ldid -h 2>&1 | head -n 1 || true
             cmake --version | head -n 1
 

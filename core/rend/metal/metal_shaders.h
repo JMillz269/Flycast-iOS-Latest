@@ -843,7 +843,7 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 // for the whole frame (a single render pass): no fragment lists in memory, no resolve pass reading them back.
 // Structured as Apple's sample "Implementing order-independent transparency with image blocks": one array per
 // field in the imageblock, each in raster order group 0, and insertion by swapping the new fragment through
-// every layer (no variable count, no shifting). The tile memory holds TILE_OIT_LAYERS fragments per pixel; past
+// every layer (no variable count, no shifting). The resolve reads the opaque colour as a plain attachment. The tile memory holds TILE_OIT_LAYERS fragments per pixel; past
 // that, the farthest two are merged into one pre-blended layer (see tileMerge), or the farthest is dropped.
 // Apple GPUs allow 64 bytes of explicit imageblock per pixel: 4 fragments of 12 bytes and the merged flags.
 // Kept apart so that, should they fail to compile, the device memory mode still works.
@@ -1117,14 +1117,16 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 }
 
 // Blend the pixel's fragments back to front over the opaque colour, and empty the list.
-// The opaque colour is read in raster order group 0 too, as in Apple's sample.
+// The opaque colour is a plain colour attachment read: unlike Apple's sample, it's not put in raster order
+// group 0, which made it read black (the opaque polygons write it through the regular colour output, outside
+// that group).
 struct TileResolveOut
 {
 	float4 color [[color(0)]];
 	TileResetView block [[imageblock_data(TileOitBlock)]];
 };
 
-fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0), raster_order_group(0)]],
+fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0)]],
 		TileOitBlock block [[imageblock_data]],
 		constant FragUniforms& u [[buffer(0)]],
 		device const uint2 *trParams [[buffer(7)]])

@@ -842,9 +842,10 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 // Same results as the device memory lists above, but the fragments of each pixel stay in on-chip tile memory
 // for the whole frame (a single render pass): no fragment lists in memory, no resolve pass reading them back.
 // The tile memory holds TILE_OIT_LAYERS fragments per pixel; past that, the farthest one is dropped.
+// Apple GPUs allow 64 bytes of explicit imageblock per pixel: 4 fragments of 12 bytes and the count.
 // Kept apart so that, should they fail to compile, the device memory mode still works.
 static const char kMetalTileOitShaderSource[] = R"MSL(
-#define TILE_OIT_LAYERS 8
+#define TILE_OIT_LAYERS 4
 
 struct TileFragment
 {

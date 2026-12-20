@@ -459,7 +459,7 @@ extern Option<int> TextureUpscale;
 extern Option<int> MaxFilteredTextureSize;
 extern Option<int> PerPixelLayers;
 #ifdef USE_METAL
-// Metal per-pixel mode: keep the transparent fragments in the GPU's tile memory (faster, up to 8 layers)
+// Metal per-pixel mode: keep the transparent fragments in the GPU's tile memory (faster, up to 4 layers)
 extern Option<bool> PerPixelTileMemory;
 #endif
 #endif

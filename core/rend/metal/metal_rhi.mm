@@ -1626,7 +1626,14 @@ static void buildTilePipelines()
 			needed = std::max(needed, [p imageblockMemoryLengthForDimensions:MTLSizeMake(16, 16, 1)]);
 		NOTICE_LOG(RENDERER, "Metal: tile memory mode: %d bytes per pixel, %d bytes per 16 x 16 tile, budget %d",
 				(int)g->tileImageblockLength, (int)needed, (int)budget);
-		if (needed == 0 || needed > budget)
+		// Apple GPUs: at most 64 bytes of explicit imageblock per pixel (Metal feature set tables)
+		if (g->tileImageblockLength > 72)
+		{
+			WARN_LOG(RENDERER, "Metal: tile memory mode: %d bytes per pixel is over the 64 byte limit, using device memory",
+					(int)g->tileImageblockLength);
+			g->tileOitSupported = false;
+		}
+		else if (needed == 0 || needed > budget)
 		{
 			WARN_LOG(RENDERER, "Metal: tile memory mode: the fragments don't fit in the tile memory, using device memory");
 			g->tileOitSupported = false;
@@ -3151,7 +3158,7 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor, boo
 	if (!g->tileLogged || tileMemory != g->tileOit)
 	{
 		if (!g->tileLogged)
-			NOTICE_LOG(RENDERER, "Metal: per-pixel mode in %s", g->tileOit ? "tile memory, 8 layers" : "device memory");
+			NOTICE_LOG(RENDERER, "Metal: per-pixel mode in %s", g->tileOit ? "tile memory, 4 layers" : "device memory");
 		g->tileLogged = true;
 	}
 	if (!g->tileOit && !ensureOitResources(width, height))

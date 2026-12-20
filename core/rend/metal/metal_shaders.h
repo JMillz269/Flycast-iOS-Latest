@@ -928,7 +928,9 @@ static bool tileMerge(TileFragment back, bool backMerged, TileFragment front, bo
 	return true;
 }
 
-static void tileInsert(thread TileOitBlock& block, TileFragment f, device const uint2 *trParams)
+// Inserts a fragment. Returns 0, or 1 if the pixel was full and two layers were merged, or 2 if the
+// farthest layer had to be dropped (no adjacent pair could be merged).
+static uint tileInsert(thread TileOitBlock& block, TileFragment f, device const uint2 *trParams)
 {
 	uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
 	const uint flags = block.count >> TILE_MERGED_SHIFT;
@@ -949,25 +951,74 @@ static void tileInsert(thread TileOitBlock& block, TileFragment f, device const 
 	l[j + 1] = f;
 	m[j + 1] = false;
 	n++;
-	uint first = 0;
+	uint result = 0;
+	uint removed = TILE_OIT_LAYERS + 1;	// none
 	if (n > TILE_OIT_LAYERS)
 	{
-		// full: merge the two farthest, or drop the farthest if they can't be merged
-		TileFragment merged;
-		if (kTileMerge && tileMerge(l[0], m[0], l[1], m[1], trParams, merged)) {
-			l[1] = merged;
-			m[1] = true;
+		// Full: merge two consecutive layers into one (exact for the usual blend modes), the farthest pair
+		// that can be merged. If none can, drop the farthest layer.
+		removed = 0;
+		result = 2;
+		if (kTileMerge)
+		{
+			for (uint i = 0; i < TILE_OIT_LAYERS; i++)
+			{
+				TileFragment merged;
+				if (tileMerge(l[i], m[i], l[i + 1], m[i + 1], trParams, merged))
+				{
+					l[i + 1] = merged;
+					m[i + 1] = true;
+					removed = i;
+					result = 1;
+					break;
+				}
+			}
 		}
-		first = 1;
 		n = TILE_OIT_LAYERS;
 	}
 	uint newFlags = 0;
-	for (uint i = 0; i < n; i++) {
-		block.frags[i] = l[i + first];
-		if (m[i + first])
+	for (uint i = 0, k = 0; i < n; i++, k++) {
+		if (k == removed)
+			k++;
+		block.frags[i] = l[k];
+		if (m[k])
 			newFlags |= 1u << i;
 	}
 	block.count = n | (newFlags << TILE_MERGED_SHIFT);
+	return result;
+}
+
+// Whether a fragment leaves the pixel unchanged when blended (such as the transparent texels of a sprite or
+// text quad): it doesn't need a layer. Conservative: not for the secondary buffer, two-volume polygons or
+// the destination alpha blend modes.
+static bool tileNoEffect(uint color, uint2 pp, float shadeScale)
+{
+	if (isTwoVolumes(pp) || getSrcSelect(pp, false) || getDstSelect(pp, false))
+		return false;
+	const uint srcFunc = getSrcBlendFunc(pp, false);
+	const uint dstFunc = getDstBlendFunc(pp, false);
+	if (srcFunc >= 6 || dstFunc >= 6)
+		return false;
+	const float4 zero = float4(0.0);
+	const float4 one = float4(1.0);
+	const float eps = 0.5 / 255.0;
+	float4 src = unpackColors(color);
+	for (int pass = 0; pass < 2; pass++)
+	{
+		if (pass == 1)
+		{
+			// a modifier volume may darken it later
+			if (!getShadowEnable(pp))
+				break;
+			src.rgb *= shadeScale;
+		}
+		// the blend as dst * D + S (affine for these modes)
+		const float4 S = src * blendCoef(srcFunc, src, zero, true);
+		const float4 D = blendCoef(dstFunc, src, one, false) + src * blendCoef(srcFunc, src, one, true) - S;
+		if (any(abs(S) > eps) || any(abs(D - 1.0) > eps))
+			return false;
+	}
+	return true;
 }
 
 // Start of each render pass: no fragments
@@ -991,20 +1042,24 @@ struct TileAppendOut
 };
 
 fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS, TileOitBlock block [[imageblock_data]],
-		device const uint2 *trParams [[buffer(7)]])
+		device const uint2 *trParams [[buffer(7)]],
+		device atomic_uint *tileStats [[buffer(6)]])	// [0] merged, [1] dropped layers
 {
 	const float depth = depthFromW(in.uv.z);
 	const float4 color = SHADE_CALL(in);
-	// Helper threads (the pixels of a 2x2 block outside the polygon, run for the texture derivatives) must
-	// not write their copy of the pixel's tile memory back: they aren't ordered with the real fragments of
-	// that pixel and would erase a layer another polygon just added (dark specks along polygon edges)
-	if (simd_is_helper_thread())
-		discard_fragment();
 	TileFragment f;
 	f.color = packColors(clamp(color, 0.0, 1.0));
 	f.depth = depth;
 	f.seq = in.polyIndex;
-	tileInsert(block, f, trParams);
+	// Only 4 layers fit: don't spend one on a fragment that changes nothing
+	if (!tileNoEffect(f.color, trParams[(f.seq & 0x3FFFFFFFu) >> 17], u.shadeScale))
+	{
+		const uint result = tileInsert(block, f, trParams);
+		if (result != 0)
+			atomic_fetch_add_explicit(&tileStats[result - 1], 1u, memory_order_relaxed);
+	}
+	else
+		discard_fragment();	// the block is left as it is
 	TileAppendOut out;
 	out.block = block;
 	out.depth = depth;
@@ -1020,8 +1075,6 @@ struct TileBlockOut
 fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOitBlock block [[imageblock_data]],
 		device const uint2 *trParams [[buffer(7)]])
 {
-	if (simd_is_helper_thread())
-		discard_fragment();	// as in oitTileAppendFragment
 	const float depth = depthFromW(in.depthW);
 	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
 	const uint merged = block.count >> TILE_MERGED_SHIFT;

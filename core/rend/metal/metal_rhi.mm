@@ -95,6 +95,14 @@ struct State
 	bool tileOitSupported = false;	// ... and the device and pipelines allow it
 	bool tileOit = false;			// the current per-pixel frame uses tile memory
 	bool tileMergeEnabled = true;	// tile memory: merge the farthest layers when full
+	// tile memory: layers merged / dropped because a pixel was full, counted by the GPU (one buffer per frame
+	// in flight, read once the GPU is done with it)
+	id<MTLBuffer> tileStatsBuf[4] = {};
+	bool tileStatsUsed[4] = {};
+	id<MTLBuffer> tileStatsCur = nil;
+	int tileStatsClassic = 0;
+	uint64_t tileMerged = 0, tileDropped = 0;
+	int tileFrames = 0;
 	bool tileLogged = false;
 	bool tileSizeLogged = false;
 	bool tileGuardChecked = false;	// the crash guard of the first tile memory pass of the session
@@ -274,6 +282,19 @@ M4_API static void m4WaitFor(uint64_t serial)
 		[m.event waitUntilSignaledValue:serial timeoutMS:20];
 }
 
+static_assert(sizeof(State::tileStatsBuf) / sizeof(State::tileStatsBuf[0]) == kInFlight, "one counter buffer per frame in flight");
+
+static void tileHarvest(int i)
+{
+	if (!g->tileStatsUsed[i] || g->tileStatsBuf[i] == nil)
+		return;
+	uint32_t *p = (uint32_t *)g->tileStatsBuf[i].contents;
+	g->tileMerged += p[0];
+	g->tileDropped += p[1];
+	p[0] = p[1] = 0;
+	g->tileStatsUsed[i] = false;
+}
+
 M4_API static bool m4Begin()
 {
 	auto& m = g->m4;
@@ -282,6 +303,7 @@ M4_API static bool m4Begin()
 		m4WaitFor(next - kInFlight);	// the allocator and upload ring of that slot must be free
 	m4Reclaim();
 	m.slot = (int)(next % kInFlight);
+	tileHarvest(m.slot);	// that slot's last frame is done
 	[(id<MTL4CommandAllocator>)m.allocators[m.slot] reset];
 	[(id<MTL4CommandBuffer>)m.commandBuffer beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)m.allocators[m.slot]];
 	m.ringOffset = 0;
@@ -2243,7 +2265,7 @@ void endGameFrame()
 			}
 			// Windows with hitches are logged at the default log level, the others with Info
 			const bool slow = g->hitches > 0;
-			char line[768];
+			char line[1024];
 			snprintf(line, sizeof(line), "%s(%s): %.1f rendered fps, %.1f presented fps | per frame: process %.2f ms, encode %.2f ms, Present %.2f ms, drawable wait %.2f ms (max %.1f), GPU %.2f ms | %d hitches (longest frame %.0f ms) | %.0f draws, %d tex uploads, %d mipmapped, %d new pipelines (%.1f ms compiling), %d RTT passes, target %dx%d, thermal %s",
 					slow ? "Metal slow frames " : "Metal perf ",
 					g->useM4 ? "Metal 4" : "classic", g->frames / wallS, presentWallMs > 0 ? (presents - 1) * 1000.0 / presentWallMs : 0.0,
@@ -2252,7 +2274,19 @@ void endGameFrame()
 					g->hitches, g->maxFrameGapMs,
 					(double)g->draws / g->frames, g->textureUploads, g->mipmapTextures, g->newPipelines, g->compileMs, g->rttPasses, g->gameWidth, g->gameHeight,
 					thermalNames[std::clamp(thermal, 0, 3)]);
-			if (slow)
+			bool notice = slow;
+			if (g->tileFrames > 0)
+			{
+				// tile memory: how often a pixel had more layers than fit (counted up to the last finished
+				// frame), shown at the default level when it happens: it's what makes this mode inexact
+				const size_t len = strlen(line);
+				snprintf(line + len, sizeof(line) - len, " | tile layers per frame: %.0f merged, %.0f dropped",
+						(double)g->tileMerged / g->tileFrames, (double)g->tileDropped / g->tileFrames);
+				notice = notice || g->tileDropped > 0 || g->tileMerged > 0;
+				g->tileMerged = g->tileDropped = 0;
+				g->tileFrames = 0;
+			}
+			if (notice)
 				NOTICE_LOG(RENDERER, "%s", line);
 			else
 				INFO_LOG(RENDERER, "%s", line);
@@ -2349,6 +2383,8 @@ static void bindFrameState()
 	{
 		if (g->oitTrParams != nil)
 			enc_setFragmentBuffer(g->oitTrParams, g->trParamsOffset, 7);
+		if (g->tileStatsCur != nil)
+			enc_setFragmentBuffer(g->tileStatsCur, 0, 6);
 	}
 	else if (g->oitActive)
 	{
@@ -3388,6 +3424,26 @@ bool oitBeginFrame(Handle rttTarget, int width, int height, bool clearColor, boo
 	flushMipmaps();
 	if (g->tileOit)
 	{
+		// the overflow counters of this frame
+		int statSlot;
+		if (g->useM4)
+			statSlot = g->m4.slot;
+		else {
+			// classic Metal: no per-frame completion here, reuse the buffers in turn (approximate counts)
+			statSlot = g->tileStatsClassic = (g->tileStatsClassic + 1) % kInFlight;
+			tileHarvest(statSlot);
+		}
+		if (g->tileStatsBuf[statSlot] == nil)
+		{
+			g->tileStatsBuf[statSlot] = [MetalContext::Instance()->getDevice() newBufferWithLength:16 options:MTLResourceStorageModeShared];
+			if (g->tileStatsBuf[statSlot] != nil) {
+				memset(g->tileStatsBuf[statSlot].contents, 0, 16);
+				track(g->tileStatsBuf[statSlot]);
+			}
+		}
+		g->tileStatsCur = g->tileStatsBuf[statSlot];
+		g->tileStatsUsed[statSlot] = g->tileStatsCur != nil;
+		g->tileFrames++;
 		g->oitActive = true;
 		if (startTileEncoder(clearColor))
 		{

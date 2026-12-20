@@ -94,6 +94,7 @@ struct State
 	bool tileOitSupported = false;	// ... and the device and pipelines allow it
 	bool tileOit = false;			// the current per-pixel frame uses tile memory
 	bool tileLogged = false;
+	bool tileSizeLogged = false;
 	NSUInteger tileImageblockLength = 0;
 	id<MTLRenderPipelineState> tileClearPipeline = nil;
 	id<MTLRenderPipelineState> tileResolvePipelines[2] = {};
@@ -3036,9 +3037,31 @@ static bool startTileEncoder(bool clearColor)
 	rp.stencilAttachment.loadAction = MTLLoadActionClear;
 	rp.stencilAttachment.clearStencil = 0;
 	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
-	rp.imageblockSampleLength = g->tileImageblockLength;	// the tile size is chosen by Metal to fit it
-	if (!startRenderEncoder(rp))
+	rp.imageblockSampleLength = g->tileImageblockLength;
+	// The tile must fit in the tile memory (32 KB): with 8 fragments per pixel, 16 x 16 pixels. Metal doesn't
+	// choose a smaller tile by itself: try 16 x 16, then 8 x 8.
+	bool started = false;
+	for (NSUInteger size : { (NSUInteger)16, (NSUInteger)8 })
+	{
+		rp.tileWidth = size;
+		rp.tileHeight = size;
+		if (startRenderEncoder(rp))
+		{
+			if (!g->tileSizeLogged)
+			{
+				NOTICE_LOG(RENDERER, "Metal: tile memory render pass: %d x %d tiles, %d bytes per pixel", (int)size, (int)size,
+						(int)g->tileImageblockLength);
+				g->tileSizeLogged = true;
+			}
+			started = true;
+			break;
+		}
+	}
+	if (!started)
+	{
+		WARN_LOG(RENDERER, "Metal: tile memory render pass refused (%d bytes per pixel)", (int)g->tileImageblockLength);
 		return false;
+	}
 	g->oitLayout = true;
 	g->oitAttachmentless = false;
 	setupEncoder(g->oitWidth, g->oitHeight);

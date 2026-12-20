@@ -858,6 +858,8 @@ struct TileFragment
 	// color = S (unorm8 x 4), seq = D (snorm8 x 4). depth is the nearest one's.
 };
 
+constant bool kTileMerge [[function_constant(18)]];	// merge the farthest layers when full
+
 #define TILE_COUNT_MASK 0xFFu
 #define TILE_MERGED_SHIFT 8u		// count bits 8 to 8 + TILE_OIT_LAYERS - 1: merged fragment flags
 
@@ -952,7 +954,7 @@ static void tileInsert(thread TileOitBlock& block, TileFragment f, device const 
 	{
 		// full: merge the two farthest, or drop the farthest if they can't be merged
 		TileFragment merged;
-		if (tileMerge(l[0], m[0], l[1], m[1], trParams, merged)) {
+		if (kTileMerge && tileMerge(l[0], m[0], l[1], m[1], trParams, merged)) {
 			l[1] = merged;
 			m[1] = true;
 		}

@@ -87,6 +87,7 @@ struct DrawState
 	bool naomi2 = false;
 	// per-pixel append pass in tile memory (set by the RHI)
 	bool tileOit = false;
+	bool tileMerge = false;	// tile memory: merge the farthest layers when full (otherwise drop)
 };
 
 // Naomi 2 polygon or modifier volume: Elan transform and lighting parameters. Layout matches the MSL struct.
@@ -194,6 +195,10 @@ bool oitFrameActive();
 // Called by the ImGui driver when the menu is open, to draw the last emulated frame behind it
 void setLastFrameCallback(void (*callback)());
 void drawLastFrame();
+
+// Tile memory per-pixel mode: merge the two farthest layers into one when a pixel is full (otherwise the
+// farthest is dropped)
+void setTileMerge(bool enabled);
 
 // MetalFX spatial upscaling: upscale the game render target to outWidth x outHeight (the size it's shown at,
 // in texture orientation) when the next screen pass starts; presentTexture(nullptr, ...) then shows the

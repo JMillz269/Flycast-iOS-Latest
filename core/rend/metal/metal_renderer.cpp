@@ -667,6 +667,7 @@ private:
 	{
 		const int width = ctx->framebufferWidth;
 		const int height = ctx->framebufferHeight;
+		metal::setTileMerge(config::PerPixelTileMerge);
 		if (!metal::oitBeginFrame(rttTarget, width, height, ctx->clearFramebuffer, config::PerPixelTileMemory))
 			return false;
 

@@ -94,6 +94,7 @@ struct State
 	bool tileShaders = false;		// the tile memory shaders compiled
 	bool tileOitSupported = false;	// ... and the device and pipelines allow it
 	bool tileOit = false;			// the current per-pixel frame uses tile memory
+	bool tileMergeEnabled = true;	// tile memory: merge the farthest layers when full
 	bool tileLogged = false;
 	bool tileSizeLogged = false;
 	bool tileGuardChecked = false;	// the crash guard of the first tile memory pass of the session
@@ -738,6 +739,7 @@ uint64_t pipelineKey(const DrawState& s)
 	k |= (uint64_t)s.area1 << 26;
 	k |= (uint64_t)s.naomi2 << 28;
 	k |= (uint64_t)(s.oitPass == 2 && s.tileOit) << 29;
+	k |= (uint64_t)(s.oitPass == 2 && s.tileOit && s.tileMerge) << 30;
 	return k;
 }
 
@@ -765,6 +767,7 @@ DrawState stateFromKey(uint64_t k)
 	s.area1 = (k >> 26) & 1;
 	s.naomi2 = (k >> 28) & 1;
 	s.tileOit = (k >> 29) & 1;
+	s.tileMerge = (k >> 30) & 1;
 	return s;
 }
 
@@ -789,6 +792,7 @@ static MTLFunctionConstantValues *constantValues(const DrawState& s)
 	// Naomi 2: no lighting for the per-pixel depth pass (as with Vulkan), second volume of two-volume polygons
 	setBool(cv, s.naomi2 && s.oitPass != 0, 16);
 	setBool(cv, s.area1, 17);
+	setBool(cv, s.oitPass == 2 && s.tileOit && s.tileMerge, 18);
 	return cv;
 }
 
@@ -2414,6 +2418,7 @@ void setState(const DrawState& state)
 	}
 	if (state.oitPass == 2)
 		pipelineState.tileOit = g->tileOit;
+		pipelineState.tileMerge = g->tileOit && g->tileMergeEnabled;
 	id<MTLRenderPipelineState> pipeline = getPipeline(pipelineState);
 	g->statePipelineOk = pipeline != nil;
 	if (pipeline == nil)
@@ -3441,6 +3446,12 @@ void oitBeginAppendPass()
 		enc_end();
 	encodeFillBuffer(g->oitCounter, NSMakeRange(0, 4), 0);
 	startAttachmentlessEncoder();
+}
+
+void setTileMerge(bool enabled)
+{
+	if (g != nullptr)
+		g->tileMergeEnabled = enabled;
 }
 
 void oitAppendBarrier()

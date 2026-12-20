@@ -284,9 +284,15 @@ void gui_settings_video()
 		header(T("Per Pixel Settings"));
 #ifdef USE_METAL
 		if (renderApi == Metal)
+		{
 			OptionCheckbox(T("Use Tile Memory"), config::PerPixelTileMemory,
-					T("Keep the transparent layers in the GPU's tile memory: much faster, but at most 4 separate layers per pixel "
-						"(where more overlap, the farthest ones are blended together, approximately). The settings below don't apply then."));
+					T("Keep the transparent layers in the GPU's tile memory: much faster, but at most 4 separate layers per pixel. "
+						"The settings below don't apply then."));
+			DisabledScope mergeScope(!config::PerPixelTileMemory);
+			OptionCheckbox(T("Blend Extra Layers"), config::PerPixelTileMerge,
+					T("With tile memory, where more than 4 transparent layers overlap, blend the farthest ones together "
+						"(approximately) instead of dropping them."));
+		}
 		DisabledScope tileScope(renderApi == Metal && config::PerPixelTileMemory);
 #endif
 

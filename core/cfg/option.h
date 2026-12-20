@@ -461,6 +461,8 @@ extern Option<int> PerPixelLayers;
 #ifdef USE_METAL
 // Metal per-pixel mode: keep the transparent fragments in the GPU's tile memory (faster, up to 4 layers)
 extern Option<bool> PerPixelTileMemory;
+// tile memory mode: blend the farthest layers together when a pixel has more than fit (otherwise drop them)
+extern Option<bool> PerPixelTileMerge;
 // Metal: upscale the game image to the screen with MetalFX when it's rendered smaller than shown
 extern Option<bool> MetalFXUpscaling;
 #endif

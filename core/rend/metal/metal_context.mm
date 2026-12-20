@@ -183,7 +183,8 @@ void MetalContext::present()
 {
 	if (drawable == nil)
 		return;
-	if (commandBuffer == nil && metal::presentDrawable((__bridge void *)drawable))
+	const double minDuration = pacingDuration();
+	if (commandBuffer == nil && metal::presentDrawable((__bridge void *)drawable, minDuration))
 	{
 		// rendered and presented by the Metal 4 queue
 	}
@@ -194,7 +195,10 @@ void MetalContext::present()
 		if (commandBuffer == nil)
 			return;
 		endRenderPass();
-		[commandBuffer presentDrawable:drawable];
+		if (minDuration > 0)
+			[commandBuffer presentDrawable:drawable afterMinimumDuration:minDuration];
+		else
+			[commandBuffer presentDrawable:drawable];
 		if (presentEvent != nil)
 			[commandBuffer encodeSignalEvent:presentEvent value:++presentValue];
 		[commandBuffer commit];
@@ -208,6 +212,29 @@ void MetalContext::present()
 		statFirstPresent = now;
 	statLastPresent = now;
 	statPresents++;
+}
+
+// Frame pacing. Only new frames are presented, so a game running at 30 fps (Sonic Adventure 2's cutscenes)
+// presents every other display refresh, but not exactly: a frame that's a little late is shown one refresh
+// late and the next one early (50 ms, then 17 ms), which looks like stutter. When the presents come at about
+// 30 per second, each frame is kept on screen at least two refreshes (slightly less than 1/30 s, so that it
+// lands on the second refresh), which evens them out at the cost of up to one frame of latency.
+double MetalContext::pacingDuration()
+{
+	const double now = CACurrentMediaTime();
+	if (pacingLast > 0)
+	{
+		const double interval = now - pacingLast;
+		if (interval < 0.25)	// longer: a pause, loading or the menu
+			pacingAvg = pacingAvg == 0 ? interval : pacingAvg * 0.9 + interval * 0.1;
+	}
+	pacingLast = now;
+	// with some hysteresis
+	if (!pacing30 && pacingAvg > 0.028 && pacingAvg < 0.045)
+		pacing30 = true;
+	else if (pacing30 && (pacingAvg < 0.024 || pacingAvg > 0.055))
+		pacing30 = false;
+	return pacing30 ? 1.0 / 30.0 - 0.004 : 0.0;
 }
 
 void MetalContext::takeStats(double& drawableWaitMs, double& maxWaitMs, int& presents, double& wallMs)

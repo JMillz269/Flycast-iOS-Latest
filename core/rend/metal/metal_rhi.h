@@ -209,5 +209,6 @@ bool screenUsesMetal4();
 // Metal 4 only: draws the ImGui draw data into the drawable (after the last frame if drawLastFrame)
 bool drawImGui(ImDrawData *drawData, bool drawLastFrame);
 // Metal 4 only: submits the screen pass and presents the drawable (id<CAMetalDrawable>). false if not in Metal 4 mode.
-bool presentDrawable(void *drawable);
+// minDuration: shown at least that long after the previous drawable (frame pacing), 0 = as soon as possible.
+bool presentDrawable(void *drawable, double minDuration);
 }

@@ -276,7 +276,7 @@ M4_API static bool m4Begin()
 }
 
 // Submits the recorded command buffer. drawable: the screen pass renders to it, present it afterwards.
-M4_API static void m4Submit(id<CAMetalDrawable> drawable = nil)
+M4_API static void m4Submit(id<CAMetalDrawable> drawable = nil, double minDuration = 0)
 {
 	auto& m = g->m4;
 	if (!m.recording)
@@ -317,7 +317,10 @@ M4_API static void m4Submit(id<CAMetalDrawable> drawable = nil)
 	if (drawable != nil)
 	{
 		[queue signalDrawable:drawable];
-		[drawable present];
+		if (minDuration > 0)
+			[drawable presentAfterMinimumDuration:minDuration];
+		else
+			[drawable present];
 	}
 	else if (!g->m4Present)
 	{
@@ -2927,7 +2930,7 @@ bool drawImGui(ImDrawData *drawData, bool drawLast)
 	return ok;
 }
 
-bool presentDrawable(void *drawablePtr)
+bool presentDrawable(void *drawablePtr, double minDuration)
 {
 	if (!screenUsesMetal4() || drawablePtr == nullptr)
 		return false;
@@ -2938,7 +2941,7 @@ bool presentDrawable(void *drawablePtr)
 		if (!g->screenRecording && !m4BeginScreen())
 			return false;
 		m4EndScreenEncoder();
-		m4Submit(drawable);
+		m4Submit(drawable, minDuration);
 		g->screenRecording = false;
 		g->screenStarted = false;
 		return true;

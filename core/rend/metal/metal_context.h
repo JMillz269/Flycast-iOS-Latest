@@ -55,6 +55,8 @@ public:
 	bool beginFrame();
 	bool isFrameActive() const { return drawable != nil; }
 	id<CAMetalDrawable> getDrawable() const { return drawable; }
+	// minimum on-screen duration of the next drawable (frame pacing of 30 fps games), 0 for none
+	double pacingDuration();
 	// Residency set of the layer's drawables, for the Metal 4 queue (nil if unavailable)
 	id<MTLResidencySet> getLayerResidencySet() const API_AVAILABLE(ios(26.0), macos(26.0), tvos(26.0)) { return layer.residencySet; }
 	id<MTLCommandBuffer> getCommandBuffer() const { return commandBuffer; }
@@ -79,6 +81,9 @@ public:
 	uint64_t getPresentValue() const { return presentValue; }
 
 private:
+	double pacingLast = 0;	// frame pacing (seconds)
+	double pacingAvg = 0;
+	bool pacing30 = false;
 	explicit MetalContext(void *window);
 	void updateSize();
 

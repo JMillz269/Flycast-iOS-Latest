@@ -841,50 +841,69 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 // Per-pixel translucency in tile memory (Apple GPU imageblocks), compiled after the main and Naomi 2 sources.
 // Same results as the device memory lists above, but the fragments of each pixel stay in on-chip tile memory
 // for the whole frame (a single render pass): no fragment lists in memory, no resolve pass reading them back.
-// The tile memory holds TILE_OIT_LAYERS fragments per pixel. Past that, the two farthest are merged into one
-// pre-blended layer (see tileMerge), so they still show, approximately, instead of disappearing.
-// Apple GPUs allow 64 bytes of explicit imageblock per pixel: 4 fragments of 12 bytes and the count.
+// Structured as Apple's sample "Implementing order-independent transparency with image blocks": one array per
+// field in the imageblock, each in raster order group 0, and insertion by swapping the new fragment through
+// every layer (no variable count, no shifting). The tile memory holds TILE_OIT_LAYERS fragments per pixel; past
+// that, the farthest two are merged into one pre-blended layer (see tileMerge), or the farthest is dropped.
+// Apple GPUs allow 64 bytes of explicit imageblock per pixel: 4 fragments of 12 bytes and the merged flags.
 // Kept apart so that, should they fail to compile, the device memory mode still works.
 static const char kMetalTileOitShaderSource[] = R"MSL(
 #define TILE_OIT_LAYERS 4
+#define TILE_EMPTY_DEPTH (-1.0)		// depth of an empty layer (fragment depths are >= 0)
 
+// A fragment, as handled by the shaders (in tile memory, its fields are in separate arrays)
 struct TileFragment
 {
 	uint color;
 	float depth;
 	uint seq;		// polygon index (as in Pixel::seq_num) and the shadow bits
-	// A merged fragment (its bit is set in TileOitBlock::count) holds instead the affine blend of the
+	// A merged fragment (its bit is set in TileOitBlock::merged) holds instead the affine blend of the
 	// fragments it replaces, applied to the colour under it as clamp(dst * D + S):
 	// color = S (unorm8 x 4), seq = D (snorm8 x 4). depth is the nearest one's.
 };
 
 constant bool kTileMerge [[function_constant(18)]];	// merge the farthest layers when full
 
-#define TILE_COUNT_MASK 0xFFu
-#define TILE_MERGED_SHIFT 8u		// count bits 8 to 8 + TILE_OIT_LAYERS - 1: merged fragment flags
-
-// The explicit imageblock: one per pixel. Every access is in submission order (raster order group 0).
+// The explicit imageblock: one per pixel. Sorted nearest first (layer 0 is the nearest), empty layers last.
+// Every member is in raster order group 0: accesses are done in submission order for each pixel.
 struct TileOitBlock
 {
-	TileFragment frags [[raster_order_group(0)]] [TILE_OIT_LAYERS];	// sorted, farthest first
-	uint count [[raster_order_group(0)]];	// fragment count, and the merged flags
+	uint colors [[raster_order_group(0)]] [TILE_OIT_LAYERS];
+	float depths [[raster_order_group(0)]] [TILE_OIT_LAYERS];	// TILE_EMPTY_DEPTH: empty layer
+	uint seqs [[raster_order_group(0)]] [TILE_OIT_LAYERS];
+	uint merged [[raster_order_group(0)]];	// bit i: layer i holds merged fragments
 };
 
-// View of the block's fragment count only
-struct TileCountView
+// The members that empty the block
+struct TileResetView
 {
-	uint count [[raster_order_group(0)]];
+	float depths [[raster_order_group(0)]] [TILE_OIT_LAYERS];
+	uint merged [[raster_order_group(0)]];
 };
 
-// Back to front, as in the device memory resolve: smaller depth first, then by polygon index.
-// A merged fragment has no polygon index: on equal depths it goes first (it replaced farther fragments).
-static bool tileBefore(TileFragment a, bool aMerged, TileFragment b, bool bMerged)
+static TileFragment tileGet(thread const TileOitBlock& block, ushort i)
+{
+	TileFragment f;
+	f.color = block.colors[i];
+	f.depth = block.depths[i];
+	f.seq = block.seqs[i];
+	return f;
+}
+
+static bool tileIsMerged(thread const TileOitBlock& block, ushort i)
+{
+	return ((block.merged >> i) & 1u) != 0;
+}
+
+// Whether a is in front of b: larger depth (nearer), then the later polygon. A merged layer replaced
+// farther fragments and has no polygon index: on equal depths it's behind.
+static bool tileNearer(TileFragment a, bool aMerged, TileFragment b, bool bMerged)
 {
 	if (a.depth != b.depth)
-		return a.depth < b.depth;
+		return a.depth > b.depth;
 	if (aMerged || bMerged)
-		return aMerged && !bMerged;
-	return (a.seq & 0x3FFFFFFFu) < (b.seq & 0x3FFFFFFFu);
+		return bMerged && !aMerged;
+	return (a.seq & 0x3FFFFFFFu) > (b.seq & 0x3FFFFFFFu);
 }
 
 // The blend of a fragment as an affine function of the colour under it: result = dst * D + S
@@ -928,63 +947,46 @@ static bool tileMerge(TileFragment back, bool backMerged, TileFragment front, bo
 	return true;
 }
 
-// Inserts a fragment. Returns 0, or 1 if the pixel was full and two layers were merged, or 2 if the
-// farthest layer had to be dropped (no adjacent pair could be merged).
+// Inserts a fragment by carrying it through every layer, swapping it with each layer it's in front of
+// (as Apple's sample does): what comes out at the end is the farthest of the pixel's fragments, or an empty
+// layer. Returns 0, or 1 if the pixel was full and the farthest two layers were merged, or 2 if the farthest
+// fragment had to be dropped.
 static uint tileInsert(thread TileOitBlock& block, TileFragment f, device const uint2 *trParams)
 {
-	uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
-	const uint flags = block.count >> TILE_MERGED_SHIFT;
-	// sorted copy with room for the new fragment
-	TileFragment l[TILE_OIT_LAYERS + 1];
-	bool m[TILE_OIT_LAYERS + 1];
-	for (uint i = 0; i < n; i++) {
-		l[i] = block.frags[i];
-		m[i] = ((flags >> i) & 1u) != 0;
-	}
-	int j = int(n) - 1;
-	while (j >= 0 && tileBefore(f, false, l[j], m[j]))
+	bool fMerged = false;
+	uint merged = block.merged;
+	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
 	{
-		l[j + 1] = l[j];
-		m[j + 1] = m[j];
-		j--;
+		const TileFragment layer = tileGet(block, i);
+		const bool layerMerged = ((merged >> i) & 1u) != 0;
+		const bool insert = tileNearer(f, fMerged, layer, layerMerged);
+		block.colors[i] = insert ? f.color : layer.color;
+		block.depths[i] = insert ? f.depth : layer.depth;
+		block.seqs[i] = insert ? f.seq : layer.seq;
+		const bool keptMerged = insert ? fMerged : layerMerged;
+		merged = (merged & ~(1u << i)) | (keptMerged ? (1u << i) : 0u);
+		f.color = insert ? layer.color : f.color;
+		f.depth = insert ? layer.depth : f.depth;
+		f.seq = insert ? layer.seq : f.seq;
+		fMerged = insert ? layerMerged : fMerged;
 	}
-	l[j + 1] = f;
-	m[j + 1] = false;
-	n++;
 	uint result = 0;
-	uint removed = TILE_OIT_LAYERS + 1;	// none
-	if (n > TILE_OIT_LAYERS)
+	if (f.depth >= 0.0)
 	{
-		// Full: merge two consecutive layers into one (exact for the usual blend modes), the farthest pair
-		// that can be merged. If none can, drop the farthest layer.
-		removed = 0;
+		// The pixel was full: f is the farthest fragment. Merge it into the farthest layer, or drop it.
 		result = 2;
-		if (kTileMerge)
+		const ushort last = TILE_OIT_LAYERS - 1;
+		TileFragment combined;
+		if (kTileMerge && tileMerge(f, fMerged, tileGet(block, last), ((merged >> last) & 1u) != 0, trParams, combined))
 		{
-			for (uint i = 0; i < TILE_OIT_LAYERS; i++)
-			{
-				TileFragment merged;
-				if (tileMerge(l[i], m[i], l[i + 1], m[i + 1], trParams, merged))
-				{
-					l[i + 1] = merged;
-					m[i + 1] = true;
-					removed = i;
-					result = 1;
-					break;
-				}
-			}
+			block.colors[last] = combined.color;
+			block.depths[last] = combined.depth;
+			block.seqs[last] = combined.seq;
+			merged |= 1u << last;
+			result = 1;
 		}
-		n = TILE_OIT_LAYERS;
 	}
-	uint newFlags = 0;
-	for (uint i = 0, k = 0; i < n; i++, k++) {
-		if (k == removed)
-			k++;
-		block.frags[i] = l[k];
-		if (m[k])
-			newFlags |= 1u << i;
-	}
-	block.count = n | (newFlags << TILE_MERGED_SHIFT);
+	block.merged = merged;
 	return result;
 }
 
@@ -1024,13 +1026,15 @@ static bool tileNoEffect(uint color, uint2 pp, float shadeScale)
 // Start of each render pass: no fragments
 struct TileClearOut
 {
-	TileCountView block [[imageblock_data(TileOitBlock)]];
+	TileResetView block [[imageblock_data(TileOitBlock)]];
 };
 
 fragment TileClearOut oitTileClearFragment(QuadOutFS in [[stage_in]])
 {
 	TileClearOut out;
-	out.block.count = 0;
+	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
+		out.block.depths[i] = TILE_EMPTY_DEPTH;
+	out.block.merged = 0;
 	return out;
 }
 
@@ -1076,13 +1080,11 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 		device const uint2 *trParams [[buffer(7)]])
 {
 	const float depth = depthFromW(in.depthW);
-	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
-	const uint merged = block.count >> TILE_MERGED_SHIFT;
-	for (uint i = 0; i < n; i++)
+	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
 	{
-		if (((merged >> i) & 1u) != 0)
-			continue;		// already blended: no shadow
-		const TileFragment f = block.frags[i];
+		const TileFragment f = tileGet(block, i);
+		if (f.depth < 0.0 || tileIsMerged(block, i))
+			continue;		// empty, or already blended: no shadow
 		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
 		if (!getShadowEnable(pp))
 			continue;
@@ -1107,33 +1109,34 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 			if ((prev & (SHADOW_STENCIL | SHADOW_ACC)) == SHADOW_ACC)
 				s = prev | SHADOW_ACC;
 		}
-		block.frags[i].seq = s;
+		block.seqs[i] = s;
 	}
 	TileBlockOut out;
 	out.block = block;
 	return out;
 }
 
-// Blend the pixel's fragments back to front over the opaque colour, and empty the list
+// Blend the pixel's fragments back to front over the opaque colour, and empty the list.
+// The opaque colour is read in raster order group 0 too, as in Apple's sample.
 struct TileResolveOut
 {
 	float4 color [[color(0)]];
-	TileCountView block [[imageblock_data(TileOitBlock)]];
+	TileResetView block [[imageblock_data(TileOitBlock)]];
 };
 
-fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0)]],
+fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0), raster_order_group(0)]],
 		TileOitBlock block [[imageblock_data]],
 		constant FragUniforms& u [[buffer(0)]],
 		device const uint2 *trParams [[buffer(7)]])
 {
 	float4 finalColor = opaque;
 	float4 secondaryBuffer = float4(0.0);
-	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
-	const uint merged = block.count >> TILE_MERGED_SHIFT;
-	for (uint i = 0; i < n; i++)
+	for (short i = TILE_OIT_LAYERS - 1; i >= 0; i--)	// farthest first
 	{
-		const TileFragment f = block.frags[i];
-		if (((merged >> i) & 1u) != 0)
+		const TileFragment f = tileGet(block, (ushort)i);
+		if (f.depth < 0.0)
+			continue;		// empty
+		if (tileIsMerged(block, (ushort)i))
 		{
 			const float4 D = unpack_snorm4x8_to_float(f.seq);
 			const float4 S = unpack_unorm4x8_to_float(f.color);
@@ -1182,7 +1185,9 @@ fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4
 	}
 	TileResolveOut out;
 	out.color = finalColor;
-	out.block.count = 0;
+	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
+		out.block.depths[i] = TILE_EMPTY_DEPTH;
+	out.block.merged = 0;
 	return out;
 }
 )MSL";

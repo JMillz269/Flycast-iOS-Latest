@@ -1419,7 +1419,8 @@ if(NOT LIBRETRO)
 				find_library(QUARTZCORE_FRAMEWORK QuartzCore)
 				target_link_libraries(${PROJECT_NAME} PRIVATE
 					${METAL_FRAMEWORK}
-					${QUARTZCORE_FRAMEWORK})
+					${QUARTZCORE_FRAMEWORK}
+					"-weak_framework MetalFX")	# iOS 16+, the app runs on 15
 			endif()
 
 			add_custom_target(Flycast.IPA ALL

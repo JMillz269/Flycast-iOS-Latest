@@ -841,7 +841,8 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 // Per-pixel translucency in tile memory (Apple GPU imageblocks), compiled after the main and Naomi 2 sources.
 // Same results as the device memory lists above, but the fragments of each pixel stay in on-chip tile memory
 // for the whole frame (a single render pass): no fragment lists in memory, no resolve pass reading them back.
-// The tile memory holds TILE_OIT_LAYERS fragments per pixel; past that, the farthest one is dropped.
+// The tile memory holds TILE_OIT_LAYERS fragments per pixel. Past that, the two farthest are merged into one
+// pre-blended layer (see tileMerge), so they still show, approximately, instead of disappearing.
 // Apple GPUs allow 64 bytes of explicit imageblock per pixel: 4 fragments of 12 bytes and the count.
 // Kept apart so that, should they fail to compile, the device memory mode still works.
 static const char kMetalTileOitShaderSource[] = R"MSL(
@@ -852,13 +853,19 @@ struct TileFragment
 	uint color;
 	float depth;
 	uint seq;		// polygon index (as in Pixel::seq_num) and the shadow bits
+	// A merged fragment (its bit is set in TileOitBlock::count) holds instead the affine blend of the
+	// fragments it replaces, applied to the colour under it as clamp(dst * D + S):
+	// color = S (unorm8 x 4), seq = D (snorm8 x 4). depth is the nearest one's.
 };
+
+#define TILE_COUNT_MASK 0xFFu
+#define TILE_MERGED_SHIFT 8u		// count bits 8 to 8 + TILE_OIT_LAYERS - 1: merged fragment flags
 
 // The explicit imageblock: one per pixel. Every access is in submission order (raster order group 0).
 struct TileOitBlock
 {
 	TileFragment frags [[raster_order_group(0)]] [TILE_OIT_LAYERS];	// sorted, farthest first
-	uint count [[raster_order_group(0)]];
+	uint count [[raster_order_group(0)]];	// fragment count, and the merged flags
 };
 
 // View of the block's fragment count only
@@ -867,32 +874,98 @@ struct TileCountView
 	uint count [[raster_order_group(0)]];
 };
 
-// Back to front, as in the device memory resolve: smaller depth first, then by polygon index
-static bool tileBefore(TileFragment a, TileFragment b)
+// Back to front, as in the device memory resolve: smaller depth first, then by polygon index.
+// A merged fragment has no polygon index: on equal depths it goes first (it replaced farther fragments).
+static bool tileBefore(TileFragment a, bool aMerged, TileFragment b, bool bMerged)
 {
-	return a.depth < b.depth || (a.depth == b.depth && (a.seq & 0x3FFFFFFFu) < (b.seq & 0x3FFFFFFFu));
+	if (a.depth != b.depth)
+		return a.depth < b.depth;
+	if (aMerged || bMerged)
+		return aMerged && !bMerged;
+	return (a.seq & 0x3FFFFFFFu) < (b.seq & 0x3FFFFFFFu);
 }
 
-static void tileInsert(thread TileOitBlock& block, TileFragment f)
+// The blend of a fragment as an affine function of the colour under it: result = dst * D + S
+// (exact for every Dreamcast blend mode except those using the destination alpha, before clamping).
+// false if it can't be expressed so (secondary accumulation buffer).
+static bool tileAffine(TileFragment f, bool merged, device const uint2 *trParams, thread float4& D, thread float4& S)
 {
-	uint n = min(block.count, (uint)TILE_OIT_LAYERS);
-	if (n == TILE_OIT_LAYERS)
+	if (merged)
 	{
-		// full: keep the nearest fragments
-		if (!tileBefore(block.frags[0], f))
-			return;		// the new one is the farthest
-		for (uint i = 1; i < n; i++)
-			block.frags[i - 1] = block.frags[i];
-		n--;
+		D = unpack_snorm4x8_to_float(f.seq);
+		S = unpack_unorm4x8_to_float(f.color);
+		return true;
+	}
+	const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
+	if (getSrcSelect(pp, false) || getDstSelect(pp, false))
+		return false;
+	const float4 src = unpackColors(f.color);
+	const uint srcFunc = getSrcBlendFunc(pp, false);
+	const uint dstFunc = getDstBlendFunc(pp, false);
+	const float4 zero = float4(0.0);
+	const float4 one = float4(1.0);
+	S = src * blendCoef(srcFunc, src, zero, true);
+	const float4 r1 = one * blendCoef(dstFunc, src, one, false) + src * blendCoef(srcFunc, src, one, true);
+	D = r1 - S;
+	return true;
+}
+
+// Merges back (blended first) and front into one fragment. false if one of them can't be merged.
+static bool tileMerge(TileFragment back, bool backMerged, TileFragment front, bool frontMerged,
+		device const uint2 *trParams, thread TileFragment& out)
+{
+	float4 D1, S1, D2, S2;
+	if (!tileAffine(back, backMerged, trParams, D1, S1) || !tileAffine(front, frontMerged, trParams, D2, S2))
+		return false;
+	// front(back(dst)) = (dst * D1 + S1) * D2 + S2
+	const float4 D = clamp(D1 * D2, -1.0, 1.0);
+	const float4 S = clamp(S1 * D2 + S2, 0.0, 1.0);
+	out.color = pack_float_to_unorm4x8(S);
+	out.seq = pack_float_to_snorm4x8(D);
+	out.depth = front.depth;
+	return true;
+}
+
+static void tileInsert(thread TileOitBlock& block, TileFragment f, device const uint2 *trParams)
+{
+	uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
+	const uint flags = block.count >> TILE_MERGED_SHIFT;
+	// sorted copy with room for the new fragment
+	TileFragment l[TILE_OIT_LAYERS + 1];
+	bool m[TILE_OIT_LAYERS + 1];
+	for (uint i = 0; i < n; i++) {
+		l[i] = block.frags[i];
+		m[i] = ((flags >> i) & 1u) != 0;
 	}
 	int j = int(n) - 1;
-	while (j >= 0 && tileBefore(f, block.frags[j]))
+	while (j >= 0 && tileBefore(f, false, l[j], m[j]))
 	{
-		block.frags[j + 1] = block.frags[j];
+		l[j + 1] = l[j];
+		m[j + 1] = m[j];
 		j--;
 	}
-	block.frags[j + 1] = f;
-	block.count = n + 1;
+	l[j + 1] = f;
+	m[j + 1] = false;
+	n++;
+	uint first = 0;
+	if (n > TILE_OIT_LAYERS)
+	{
+		// full: merge the two farthest, or drop the farthest if they can't be merged
+		TileFragment merged;
+		if (tileMerge(l[0], m[0], l[1], m[1], trParams, merged)) {
+			l[1] = merged;
+			m[1] = true;
+		}
+		first = 1;
+		n = TILE_OIT_LAYERS;
+	}
+	uint newFlags = 0;
+	for (uint i = 0; i < n; i++) {
+		block.frags[i] = l[i + first];
+		if (m[i + first])
+			newFlags |= 1u << i;
+	}
+	block.count = n | (newFlags << TILE_MERGED_SHIFT);
 }
 
 // Start of each render pass: no fragments
@@ -915,7 +988,8 @@ struct TileAppendOut
 	float depth [[depth(any)]];
 };
 
-fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS, TileOitBlock block [[imageblock_data]])
+fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS, TileOitBlock block [[imageblock_data]],
+		device const uint2 *trParams [[buffer(7)]])
 {
 	const float depth = depthFromW(in.uv.z);
 	const float4 color = SHADE_CALL(in);
@@ -923,7 +997,7 @@ fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS,
 	f.color = packColors(clamp(color, 0.0, 1.0));
 	f.depth = depth;
 	f.seq = in.polyIndex;
-	tileInsert(block, f);
+	tileInsert(block, f, trParams);
 	TileAppendOut out;
 	out.block = block;
 	out.depth = depth;
@@ -940,9 +1014,12 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 		device const uint2 *trParams [[buffer(7)]])
 {
 	const float depth = depthFromW(in.depthW);
-	const uint n = min(block.count, (uint)TILE_OIT_LAYERS);
+	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
+	const uint merged = block.count >> TILE_MERGED_SHIFT;
 	for (uint i = 0; i < n; i++)
 	{
+		if (((merged >> i) & 1u) != 0)
+			continue;		// already blended: no shadow
 		const TileFragment f = block.frags[i];
 		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
 		if (!getShadowEnable(pp))
@@ -989,10 +1066,18 @@ fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4
 {
 	float4 finalColor = opaque;
 	float4 secondaryBuffer = float4(0.0);
-	const uint n = min(block.count, (uint)TILE_OIT_LAYERS);
+	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
+	const uint merged = block.count >> TILE_MERGED_SHIFT;
 	for (uint i = 0; i < n; i++)
 	{
 		const TileFragment f = block.frags[i];
+		if (((merged >> i) & 1u) != 0)
+		{
+			const float4 D = unpack_snorm4x8_to_float(f.seq);
+			const float4 S = unpack_unorm4x8_to_float(f.color);
+			finalColor = clamp(finalColor * D + S, 0.0, 1.0);
+			continue;
+		}
 		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
 		bool area1 = false;
 		bool shadowed = false;

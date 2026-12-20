@@ -195,6 +195,12 @@ bool oitFrameActive();
 void setLastFrameCallback(void (*callback)());
 void drawLastFrame();
 
+// MetalFX spatial upscaling: upscale the game render target to outWidth x outHeight (the size it's shown at,
+// in texture orientation) when the next screen pass starts; presentTexture(nullptr, ...) then shows the
+// upscaled image. Call before every beginScreenPass, with 0 x 0 for no upscaling. Does nothing if MetalFX is
+// unavailable or the game image isn't smaller than the output.
+void requestUpscale(int outWidth, int outHeight);
+
 // Start (or continue) the drawable's render pass, clearing it to black. false if no drawable is available.
 bool beginScreenPass();
 

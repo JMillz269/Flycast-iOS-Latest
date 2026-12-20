@@ -115,6 +115,7 @@ Option<bool> DupeFrames("rend.DupeFrames", false);
 Option<int> PerPixelLayers("rend.PerPixelLayers", 32);
 #ifdef USE_METAL
 Option<bool> PerPixelTileMemory("rend.PerPixelTileMemory", true);
+Option<bool> MetalFXUpscaling("rend.MetalFXUpscaling", false);
 #endif
 #ifdef TARGET_UWP
 Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);

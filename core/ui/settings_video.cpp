@@ -221,6 +221,12 @@ void gui_settings_video()
         ShowHelpMarker(T("Internal render resolution. Higher is better, but more demanding on the GPU. Values higher than your display resolution (but no more than double your display resolution) can be used for supersampling, which provides high-quality antialiasing without reducing sharpness."));
 		OptionCheckbox(T("Integer Scaling"), config::IntegerScale, T("Scales the output by the maximum integer multiple allowed by the display resolution."));
 		OptionCheckbox(T("Linear Interpolation"), config::LinearInterpolation, T("Scales the output with linear interpolation. Will use nearest neighbor interpolation otherwise. Disable with integer scaling."));
+#ifdef USE_METAL
+		if (renderApi == Metal)
+			OptionCheckbox(T("MetalFX Upscaling"), config::MetalFXUpscaling,
+					T("Sharpens the game image with Apple's MetalFX upscaler when the internal resolution is lower than the screen. "
+						"Use it with a lower internal resolution (such as 720 or 960) to save power and heat."));
+#endif
 #ifndef TARGET_IPHONE
     	OptionCheckbox(T("VSync"), config::VSync, T("Synchronizes the frame rate with the screen refresh rate. Recommended"));
     	ImGui::Indent();
@@ -279,8 +285,8 @@ void gui_settings_video()
 #ifdef USE_METAL
 		if (renderApi == Metal)
 			OptionCheckbox(T("Use Tile Memory"), config::PerPixelTileMemory,
-					T("Keep the transparent layers in the GPU's tile memory: much faster, but at most 4 layers per pixel "
-						"(where more overlap, the farthest ones are dropped). The settings below don't apply then."));
+					T("Keep the transparent layers in the GPU's tile memory: much faster, but at most 4 separate layers per pixel "
+						"(where more overlap, the farthest ones are blended together, approximately). The settings below don't apply then."));
 		DisabledScope tileScope(renderApi == Metal && config::PerPixelTileMemory);
 #endif
 

@@ -928,18 +928,25 @@ public:
 	}
 
 private:
-	// Draws the last frame (game or 2D framebuffer) into the drawable's current pass
-	bool drawFrameQuad()
+	// The last frame (game or 2D framebuffer) and where it goes on the drawable
+	struct FrameQuad
 	{
-		metal::Handle texture = nullptr;
+		metal::Handle texture = nullptr;	// null: the game render target
+		bool gameTarget = false;
+		float quad[20];
+		int x = 0, y = 0, width = 0, height = 0;
+	};
+
+	bool getFrameQuad(FrameQuad& fq)
+	{
 		bool haveContent = false;
 		float ar = 4.f / 3.f;
 		int texWidth = 640;
 		int texHeight = 480;
 		if (framebufferRendered || config::EmulateFramebuffer)
 		{
-			texture = framebufferTexture;
-			haveContent = texture != nullptr;
+			fq.texture = framebufferTexture;
+			haveContent = fq.texture != nullptr;
 			ar = getDCFramebufferAspectRatio();
 			texWidth = fbWidth;
 			texHeight = fbHeight;
@@ -947,41 +954,64 @@ private:
 		else if (metal::hasGameTarget())
 		{
 			haveContent = true;
+			fq.gameTarget = true;
 			ar = aspectRatio;
 			texWidth = frameWidth;
 			texHeight = frameHeight;
 		}
-		if (haveContent)
-		{
-			const int width = settings.display.width;
-			const int height = settings.display.height;
-			float quad[20] = {
-				-1, -1, 0, 0, 0,
-				 1, -1, 0, 1, 0,
-				-1,  1, 0, 0, 1,
-				 1,  1, 0, 1, 1,
-			};
-			float shiftX, shiftY;
-			getVideoShift(shiftX, shiftY);
-			quad[0] = quad[10] = -1.f + shiftX * 2.f / texWidth;
-			quad[5] = quad[15] = quad[0] + 2;
-			quad[1] = quad[6] = -1.f + shiftY * 2.f / texHeight;
-			quad[11] = quad[16] = quad[1] + 2;
+		if (!haveContent)
+			return false;
+		const int width = settings.display.width;
+		const int height = settings.display.height;
+		static const float quad[20] = {
+			-1, -1, 0, 0, 0,
+			 1, -1, 0, 1, 0,
+			-1,  1, 0, 0, 1,
+			 1,  1, 0, 1, 1,
+		};
+		memcpy(fq.quad, quad, sizeof(quad));
+		float shiftX, shiftY;
+		getVideoShift(shiftX, shiftY);
+		fq.quad[0] = fq.quad[10] = -1.f + shiftX * 2.f / texWidth;
+		fq.quad[5] = fq.quad[15] = fq.quad[0] + 2;
+		fq.quad[1] = fq.quad[6] = -1.f + shiftY * 2.f / texHeight;
+		fq.quad[11] = fq.quad[16] = fq.quad[1] + 2;
 
-			int dx = 0;
-			int dy = 0;
-			getWindowboxDimensions(width, height, ar, dx, dy, config::Rotate90);
-			metal::presentTexture(texture, dx, dy, width - dx * 2, height - dy * 2, quad,
-					config::Rotate90, !config::LinearInterpolation, false);
-		}
-		return haveContent;
+		int dx = 0;
+		int dy = 0;
+		getWindowboxDimensions(width, height, ar, dx, dy, config::Rotate90);
+		fq.x = dx;
+		fq.y = dy;
+		fq.width = width - dx * 2;
+		fq.height = height - dy * 2;
+		return fq.width > 0 && fq.height > 0;
+	}
+
+	// Draws the last frame into the drawable's current pass (menu background)
+	bool drawFrameQuad()
+	{
+		FrameQuad fq;
+		if (!getFrameQuad(fq))
+			return false;
+		metal::presentTexture(fq.texture, fq.x, fq.y, fq.width, fq.height, fq.quad,
+				config::Rotate90, !config::LinearInterpolation, false);
+		return true;
 	}
 
 	bool doPresent()
 	{
+		FrameQuad fq;
+		const bool haveContent = getFrameQuad(fq);
+		// MetalFX: upscale the game image to the size it's shown at (in texture orientation)
+		if (haveContent && fq.gameTarget && config::MetalFXUpscaling)
+			metal::requestUpscale(config::Rotate90 ? fq.height : fq.width, config::Rotate90 ? fq.width : fq.height);
+		else
+			metal::requestUpscale(0, 0);
 		if (!metal::beginScreenPass())
 			return false;
-		const bool haveContent = drawFrameQuad();
+		if (haveContent)
+			metal::presentTexture(fq.texture, fq.x, fq.y, fq.width, fq.height, fq.quad,
+					config::Rotate90, !config::LinearInterpolation, false);
 		if (!presentLogged) {
 			NOTICE_LOG(RENDERER, "MetalRenderer: first frame presented (content %d)", (int)haveContent);
 			presentLogged = true;

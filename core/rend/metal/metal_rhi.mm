@@ -5,6 +5,7 @@
 */
 #include "metal_rhi.h"
 #include "metal_context.h"
+#import <MetalFX/MetalFX.h>
 #include "metal_shaders.h"
 #include "log/Log.h"
 #include "imgui.h"
@@ -112,6 +113,18 @@ struct State
 	bool screenRecording = false;	// the current Metal 4 command buffer holds the screen pass
 	bool screenStarted = false;		// the drawable was cleared in this frame (a reopened pass loads it)
 	id<MTLRenderPipelineState> imguiPipeline = nil;
+	// MetalFX spatial upscaling of the game image (requestUpscale)
+	id fxScaler = nil;				// id<MTLFXSpatialScaler>, or id<MTL4FXSpatialScaler> with Metal 4
+	bool fxM4 = false;
+	id<MTLTexture> fxOutput = nil;
+	id<MTLFence> fxFence = nil;		// Metal 4: game frame -> MetalFX -> screen pass
+	id<MTLBuffer> fxScratch = nil;	// Metal 4: target of the blit that waits for the game frame
+	int fxInW = 0, fxInH = 0, fxOutW = 0, fxOutH = 0;
+	bool fxFailed = false;			// no scaler for these sizes
+	bool fxUnsupportedLogged = false;
+	bool fxLargerLogged = false;
+	int fxReqW = 0, fxReqH = 0;		// requested for the next screen pass
+	bool fxReady = false;			// fxOutput holds the upscaled image of this screen pass
 	struct M4
 	{
 		id queue = nil;				// id<MTL4CommandQueue>
@@ -2448,6 +2461,186 @@ bool screenUsesMetal4() {
 }
 
 // Starts (or continues) the drawable's render pass on the Metal 4 queue
+// ---------------------------------------------------------------------------------------------
+// MetalFX spatial upscaling. The game is rendered at the internal resolution; when that's smaller than
+// the size it's shown at, MetalFX upscales it to exactly that size (sharper than a bilinear stretch), and
+// the screen pass then copies it 1:1. Encoded in the screen command buffer, before the drawable's pass.
+// ---------------------------------------------------------------------------------------------
+
+void requestUpscale(int outWidth, int outHeight)
+{
+	if (g == nullptr)
+		return;
+	g->fxReqW = outWidth;
+	g->fxReqH = outHeight;
+	g->fxReady = false;
+}
+
+#define FX_API API_AVAILABLE(ios(16.0), macos(13.0), tvos(16.0))
+
+// The scaler and its output texture for these sizes. false if MetalFX can't be used.
+FX_API static bool fxEnsure(int inW, int inH, int outW, int outH, bool m4)
+{
+	if (g->fxInW == inW && g->fxInH == inH && g->fxOutW == outW && g->fxOutH == outH && g->fxM4 == m4)
+	{
+		if (g->fxFailed)
+			return false;
+		if (g->fxScaler != nil)
+			return true;
+	}
+	MetalContext *ctx = MetalContext::Instance();
+	id<MTLDevice> device = ctx->getDevice();
+	retire(g->fxScaler, false);
+	retire(g->fxOutput);
+	g->fxScaler = nil;
+	g->fxOutput = nil;
+	g->fxInW = inW;
+	g->fxInH = inH;
+	g->fxOutW = outW;
+	g->fxOutH = outH;
+	g->fxM4 = m4;
+	g->fxFailed = true;
+	const auto start = std::chrono::steady_clock::now();
+
+	MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+	d.colorTextureFormat = g->gameColor.pixelFormat;
+	d.outputTextureFormat = g->gameColor.pixelFormat;
+	d.inputWidth = inW;
+	d.inputHeight = inH;
+	d.outputWidth = outW;
+	d.outputHeight = outH;
+	d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;	// the game image is sRGB-encoded
+	id scaler = nil;
+	if (m4)
+	{
+		if (@available(iOS 26.0, macOS 26.0, tvOS 26.0, *))
+			if ([MTLFXSpatialScalerDescriptor supportsMetal4FX:device] && g->m4.plainCompiler != nil)
+				scaler = [d newSpatialScalerWithDevice:device compiler:(id<MTL4Compiler>)g->m4.plainCompiler];
+	}
+	else if ([MTLFXSpatialScalerDescriptor supportsDevice:device])
+		scaler = [d newSpatialScalerWithDevice:device];
+	if (scaler == nil)
+	{
+		if (!g->fxUnsupportedLogged)
+			WARN_LOG(RENDERER, "Metal: MetalFX spatial upscaling unavailable (%s), using a plain stretch", m4 ? "Metal 4" : "classic Metal");
+		g->fxUnsupportedLogged = true;
+		return false;
+	}
+	id<MTLFXSpatialScalerBase> base = (id<MTLFXSpatialScalerBase>)scaler;
+	if ((g->gameColor.usage & base.colorTextureUsage) != base.colorTextureUsage)
+	{
+		if (!g->fxUnsupportedLogged)
+			WARN_LOG(RENDERER, "Metal: MetalFX needs game target usage %x (has %x)", (int)base.colorTextureUsage, (int)g->gameColor.usage);
+		g->fxUnsupportedLogged = true;
+		return false;
+	}
+	MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:g->gameColor.pixelFormat
+			width:outW height:outH mipmapped:NO];
+	od.usage = base.outputTextureUsage | MTLTextureUsageShaderRead;
+	od.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> output = [device newTextureWithDescriptor:od];
+	if (output == nil)
+		return false;
+	if (m4)
+	{
+		if (g->fxFence == nil)
+			g->fxFence = [device newFence];
+		if (g->fxScratch == nil) {
+			g->fxScratch = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+			track(g->fxScratch);
+		}
+		if (g->fxFence == nil || g->fxScratch == nil)
+			return false;
+	}
+	track(output);
+	g->fxScaler = scaler;
+	g->fxOutput = output;
+	g->fxFailed = false;
+	NOTICE_LOG(RENDERER, "Metal: MetalFX spatial upscaling %d x %d to %d x %d (%s, set up in %.0f ms)", inW, inH, outW, outH,
+			m4 ? "Metal 4" : "classic Metal",
+			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+	return true;
+}
+
+// Whether the requested upscale applies to this screen pass, and sets up the scaler
+static bool fxPrepare(bool m4)
+{
+	const int outW = g->fxReqW;
+	const int outH = g->fxReqH;
+	g->fxReqW = g->fxReqH = 0;
+	g->fxReady = false;
+	if (outW <= 0 || outH <= 0 || g->gameColor == nil || g->useM4 != m4)
+		return false;
+	const int inW = (int)g->gameWidth;
+	const int inH = (int)g->gameHeight;
+	if (inW > outW || inH > outH || (inW == outW && inH == outH))
+	{
+		// not an upscale: a plain stretch (or downscale) is used
+		if (!g->fxLargerLogged)
+			NOTICE_LOG(RENDERER, "Metal: MetalFX not used: the game image (%d x %d) isn't smaller than the screen area (%d x %d)",
+					inW, inH, outW, outH);
+		g->fxLargerLogged = true;
+		return false;
+	}
+	g->fxLargerLogged = false;
+	if (@available(iOS 16.0, macOS 13.0, tvOS 16.0, *))
+		return fxEnsure(inW, inH, outW, outH, m4);
+	return false;
+}
+
+static void fxEncodeClassic()
+{
+	if (!fxPrepare(false))
+		return;
+	if (@available(iOS 16.0, macOS 13.0, tvOS 16.0, *)) {} else return;
+	MetalContext *ctx = MetalContext::Instance();
+	id<MTLCommandBuffer> cb = [ctx->getQueue() commandBuffer];
+	if (cb == nil)
+		return;
+	id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)g->fxScaler;
+	scaler.colorTexture = g->gameColor;
+	scaler.outputTexture = g->fxOutput;
+	scaler.inputContentWidth = g->fxInW;
+	scaler.inputContentHeight = g->fxInH;
+	[scaler encodeToCommandBuffer:cb];
+	State *state = g;
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		if (g != state)
+			return;
+		const double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
+		double expected = state->gpuMs.load();
+		while (!state->gpuMs.compare_exchange_weak(expected, expected + ms)) {}
+	}];
+	// same queue as the game frame, committed after it: the game target is finished first (tracked textures)
+	[cb commit];
+	g->fxReady = true;
+}
+
+// Into the screen command buffer, before the drawable's render pass is opened
+M4_API static void fxEncodeM4()
+{
+	if (!fxPrepare(true))
+		return;
+	id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)g->m4.commandBuffer;
+	// The game frame was rendered by an earlier submission: a blit waits for it, then signals the fence
+	// that MetalFX waits on (and updates when it's done)
+	id<MTL4ComputeCommandEncoder> wait = [cb computeCommandEncoder];
+	if (wait == nil)
+		return;
+	[wait barrierAfterQueueStages:kAllGraphicsStages beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+	[wait fillBuffer:g->fxScratch range:NSMakeRange(0, 4) value:0];
+	[wait updateFence:g->fxFence afterEncoderStages:MTLStageBlit];
+	[wait endEncoding];
+	id<MTL4FXSpatialScaler> scaler = (id<MTL4FXSpatialScaler>)g->fxScaler;
+	scaler.colorTexture = g->gameColor;
+	scaler.outputTexture = g->fxOutput;
+	scaler.inputContentWidth = g->fxInW;
+	scaler.inputContentHeight = g->fxInH;
+	scaler.fence = g->fxFence;
+	[scaler encodeToCommandBuffer:cb];
+	g->fxReady = true;
+}
+
 M4_API static bool m4BeginScreen()
 {
 	MetalContext *ctx = MetalContext::Instance();
@@ -2461,6 +2654,7 @@ M4_API static bool m4BeginScreen()
 	if (!g->m4.recording && !beginCommandBuffer())
 		return false;
 	g->screenRecording = true;
+	fxEncodeM4();
 	MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
 	rp.colorAttachments[0].texture = drawable.texture;
 	rp.colorAttachments[0].loadAction = g->screenStarted ? MTLLoadActionLoad : MTLLoadActionClear;
@@ -2472,6 +2666,13 @@ M4_API static bool m4BeginScreen()
 	// the game target was written by earlier submissions
 	[enc barrierAfterQueueStages:kAllGraphicsStages beforeStages:(MTLStageVertex | MTLStageFragment)
 			visibilityOptions:MTL4VisibilityOptionDevice];
+	if (g->fxReady)
+	{
+		// and the upscaled image by MetalFX, just before
+		[enc barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit) beforeStages:MTLStageFragment
+				visibilityOptions:MTL4VisibilityOptionDevice];
+		[enc waitForFence:g->fxFence beforeEncoderStages:MTLStageFragment];
+	}
 	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.vertexTable atStages:MTLRenderStageVertex];
 	[enc setArgumentTable:(id<MTL4ArgumentTable>)g->m4.fragmentTable atStages:MTLRenderStageFragment];
 	MTLViewport viewport = { 0.0, 0.0, (double)drawable.texture.width, (double)drawable.texture.height, 0.0, 1.0 };
@@ -2495,6 +2696,10 @@ bool beginScreenPass()
 	}
 	// make sure the offscreen frame is submitted before the drawable's command buffer
 	endGameFrame();
+	if (ctx->getCommandBuffer() == nil)	// the drawable's pass isn't started yet
+		fxEncodeClassic();
+	else
+		g->fxReqW = g->fxReqH = 0;
 	return ctx->beginRenderPass(MTLClearColorMake(0, 0, 0, 1)) != nil;
 }
 
@@ -2686,7 +2891,8 @@ bool presentTexture(Handle handle, int viewX, int viewY, int viewWidth, int view
 	MetalContext *ctx = MetalContext::Instance();
 	if (g == nullptr || ctx == nullptr)
 		return false;
-	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle : g->gameColor;
+	id<MTLTexture> texture = handle != nullptr ? (__bridge id<MTLTexture>)handle
+			: g->fxReady && g->fxOutput != nil ? g->fxOutput : g->gameColor;
 	if (texture == nil || viewWidth <= 0 || viewHeight <= 0)
 		return false;
 	if (screenUsesMetal4())

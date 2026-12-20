@@ -115,6 +115,7 @@ bool MetalContext::beginFrame()
 		drawable = [layer nextDrawable];
 		const double waitMs = (CACurrentMediaTime() - waitStart) * 1000.0;
 		statWaitMs += waitMs;
+		pacingWait += waitMs / 1000.0;
 		if (waitMs > statMaxWaitMs)
 			statMaxWaitMs = waitMs;
 		if (drawable == nil)
@@ -224,16 +225,23 @@ double MetalContext::pacingDuration()
 	const double now = CACurrentMediaTime();
 	if (pacingLast > 0)
 	{
-		const double interval = now - pacingLast;
-		if (interval < 0.25)	// longer: a pause, loading or the menu
+		// The game's own frame interval: without the time spent waiting for a drawable, which the pacing
+		// itself causes (otherwise, once on, the pacing would hold a 60 fps game at 30 fps for good)
+		const double interval = std::max(0.0, now - pacingLast - pacingWait);
+		if (now - pacingLast < 0.25)	// longer: a pause, loading or the menu
 			pacingAvg = pacingAvg == 0 ? interval : pacingAvg * 0.9 + interval * 0.1;
 	}
 	pacingLast = now;
+	pacingWait = 0;
 	// with some hysteresis
 	if (!pacing30 && pacingAvg > 0.028 && pacingAvg < 0.045)
 		pacing30 = true;
 	else if (pacing30 && (pacingAvg < 0.024 || pacingAvg > 0.055))
 		pacing30 = false;
+	if (pacing30 != pacingLogged30) {
+		NOTICE_LOG(RENDERER, "Metal: 30 fps frame pacing %s (frame interval %.1f ms)", pacing30 ? "on" : "off", pacingAvg * 1000.0);
+		pacingLogged30 = pacing30;
+	}
 	return pacing30 ? 1.0 / 30.0 - 0.004 : 0.0;
 }
 

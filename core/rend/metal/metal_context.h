@@ -83,7 +83,9 @@ public:
 private:
 	double pacingLast = 0;	// frame pacing (seconds)
 	double pacingAvg = 0;
+	double pacingWait = 0;	// drawable wait since the last present
 	bool pacing30 = false;
+	bool pacingLogged30 = false;
 	explicit MetalContext(void *window);
 	void updateSize();
 

@@ -995,6 +995,11 @@ fragment TileAppendOut oitTileAppendFragment(VtxOut in [[stage_in]], SHADE_ARGS,
 {
 	const float depth = depthFromW(in.uv.z);
 	const float4 color = SHADE_CALL(in);
+	// Helper threads (the pixels of a 2x2 block outside the polygon, run for the texture derivatives) must
+	// not write their copy of the pixel's tile memory back: they aren't ordered with the real fragments of
+	// that pixel and would erase a layer another polygon just added (dark specks along polygon edges)
+	if (simd_is_helper_thread())
+		discard_fragment();
 	TileFragment f;
 	f.color = packColors(clamp(color, 0.0, 1.0));
 	f.depth = depth;
@@ -1015,6 +1020,8 @@ struct TileBlockOut
 fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOitBlock block [[imageblock_data]],
 		device const uint2 *trParams [[buffer(7)]])
 {
+	if (simd_is_helper_thread())
+		discard_fragment();	// as in oitTileAppendFragment
 	const float depth = depthFromW(in.depthW);
 	const uint n = min(block.count & TILE_COUNT_MASK, (uint)TILE_OIT_LAYERS);
 	const uint merged = block.count >> TILE_MERGED_SHIFT;

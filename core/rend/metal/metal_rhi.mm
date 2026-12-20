@@ -95,6 +95,7 @@ struct State
 	bool tileOit = false;			// the current per-pixel frame uses tile memory
 	bool tileLogged = false;
 	bool tileSizeLogged = false;
+	bool tileGuardChecked = false;	// the crash guard of the first tile memory pass of the session
 	NSUInteger tileImageblockLength = 0;
 	id<MTLRenderPipelineState> tileClearPipeline = nil;
 	id<MTLRenderPipelineState> tileResolvePipelines[2] = {};
@@ -1614,6 +1615,23 @@ static void buildTilePipelines()
 	dd.backFaceStencil = sd;
 	g->tileClearState = [MetalContext::Instance()->getDevice() newDepthStencilStateWithDescriptor:dd];
 	g->tileOitSupported = ok && g->tileClearState != nil && g->tileImageblockLength > 0;
+	if (g->tileOitSupported)
+	{
+		// The tile must fit in the tile memory: check with the actual memory the GPU needs for a 16 x 16 tile
+		// (an invalid render pass makes Metal 4 abort the app)
+		id<MTLDevice> device = MetalContext::Instance()->getDevice();
+		const NSUInteger budget = device.maxThreadgroupMemoryLength;
+		NSUInteger needed = 0;
+		for (id<MTLRenderPipelineState> p : { g->tileClearPipeline, g->tileResolvePipelines[0], g->tileResolvePipelines[1] })
+			needed = std::max(needed, [p imageblockMemoryLengthForDimensions:MTLSizeMake(16, 16, 1)]);
+		NOTICE_LOG(RENDERER, "Metal: tile memory mode: %d bytes per pixel, %d bytes per 16 x 16 tile, budget %d",
+				(int)g->tileImageblockLength, (int)needed, (int)budget);
+		if (needed == 0 || needed > budget)
+		{
+			WARN_LOG(RENDERER, "Metal: tile memory mode: the fragments don't fit in the tile memory, using device memory");
+			g->tileOitSupported = false;
+		}
+	}
 }
 
 // The fixed pipelines (modifier volumes, depth pass, per-pixel resolve and translucent volumes) aren't in the
@@ -1841,6 +1859,15 @@ bool init(int perPixelLayers, int64_t pixelBufferBytes)
 	track(g->dummy);
 
 	NOTICE_LOG(RENDERER, "Metal: MSL library compiled");
+	{
+		NSURL *guard = cacheFileURL(@"tile-attempt");
+		if (guard != nil && [[NSFileManager defaultManager] fileExistsAtPath:guard.path])
+		{
+			WARN_LOG(RENDERER, "Metal: the last tile memory render pass crashed: tile memory mode disabled (device memory is used)");
+			g->tileShaders = false;
+			g->tileGuardChecked = true;	// keep the marker: stays disabled for this build
+		}
+	}
 	openPipelineCache();
 	preloadPipelines();
 	return true;
@@ -3038,29 +3065,30 @@ static bool startTileEncoder(bool clearColor)
 	rp.stencilAttachment.clearStencil = 0;
 	rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
 	rp.imageblockSampleLength = g->tileImageblockLength;
-	// The tile must fit in the tile memory (32 KB): with 8 fragments per pixel, 16 x 16 pixels. Metal doesn't
-	// choose a smaller tile by itself: try 16 x 16, then 8 x 8.
-	bool started = false;
-	for (NSUInteger size : { (NSUInteger)16, (NSUInteger)8 })
+	rp.tileWidth = 16;	// checked against the tile memory budget by buildTilePipelines
+	rp.tileHeight = 16;
+	// Metal 4 aborts the app on a render pass it finds invalid. Should that happen, a marker file left behind
+	// disables the tile memory mode at the next launch.
+	NSURL *guard = cacheFileURL(@"tile-attempt");
+	const bool firstAttempt = !g->tileGuardChecked;
+	if (firstAttempt && guard != nil)
+		[[NSData data] writeToURL:guard atomically:NO];
+	const bool started = startRenderEncoder(rp);
+	if (firstAttempt)
 	{
-		rp.tileWidth = size;
-		rp.tileHeight = size;
-		if (startRenderEncoder(rp))
-		{
-			if (!g->tileSizeLogged)
-			{
-				NOTICE_LOG(RENDERER, "Metal: tile memory render pass: %d x %d tiles, %d bytes per pixel", (int)size, (int)size,
-						(int)g->tileImageblockLength);
-				g->tileSizeLogged = true;
-			}
-			started = true;
-			break;
-		}
+		g->tileGuardChecked = true;
+		if (guard != nil)
+			[[NSFileManager defaultManager] removeItemAtURL:guard error:nil];
 	}
 	if (!started)
 	{
 		WARN_LOG(RENDERER, "Metal: tile memory render pass refused (%d bytes per pixel)", (int)g->tileImageblockLength);
 		return false;
+	}
+	if (!g->tileSizeLogged)
+	{
+		NOTICE_LOG(RENDERER, "Metal: tile memory render pass started (16 x 16 tiles)");
+		g->tileSizeLogged = true;
 	}
 	g->oitLayout = true;
 	g->oitAttachmentless = false;

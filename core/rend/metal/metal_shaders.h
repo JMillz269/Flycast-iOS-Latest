@@ -849,7 +849,12 @@ vertex ModVolOut n2ModVolVertex(ModVolIn in [[stage_in]], constant VtxUniforms& 
 // Kept apart so that, should they fail to compile, the device memory mode still works.
 static const char kMetalTileOitShaderSource[] = R"MSL(
 #define TILE_OIT_LAYERS 4
-#define TILE_EMPTY_DEPTH (-1.0)		// depth of an empty layer (fragment depths are >= 0)
+#define TILE_EMPTY_DEPTH (-1.0)		// depth of an empty layer (fragment depths are > -0.59, see depthFromW)
+
+static bool tileEmpty(float depth)
+{
+	return depth < -0.9;
+}
 
 // A fragment, as handled by the shaders (in tile memory, its fields are in separate arrays)
 struct TileFragment
@@ -872,13 +877,6 @@ struct TileOitBlock
 	float depths [[raster_order_group(0)]] [TILE_OIT_LAYERS];	// TILE_EMPTY_DEPTH: empty layer
 	uint seqs [[raster_order_group(0)]] [TILE_OIT_LAYERS];
 	uint merged [[raster_order_group(0)]];	// bit i: layer i holds merged fragments
-};
-
-// The members that empty the block
-struct TileResetView
-{
-	float depths [[raster_order_group(0)]] [TILE_OIT_LAYERS];
-	uint merged [[raster_order_group(0)]];
 };
 
 static TileFragment tileGet(thread const TileOitBlock& block, ushort i)
@@ -971,7 +969,7 @@ static uint tileInsert(thread TileOitBlock& block, TileFragment f, device const 
 		fMerged = insert ? layerMerged : fMerged;
 	}
 	uint result = 0;
-	if (f.depth >= 0.0)
+	if (!tileEmpty(f.depth))
 	{
 		// The pixel was full: f is the farthest fragment. Merge it into the farthest layer, or drop it.
 		result = 2;
@@ -1023,17 +1021,22 @@ static bool tileNoEffect(uint color, uint2 pp, float shadeScale)
 	return true;
 }
 
-// Start of each render pass: no fragments
+// Start of each render pass: no fragments. Writes the whole block (no partial view of it: a view of only
+// some of its arrays didn't reach the tile memory, leaving zeros that looked like 4 black layers).
 struct TileClearOut
 {
-	TileResetView block [[imageblock_data(TileOitBlock)]];
+	TileOitBlock block [[imageblock_data]];
 };
 
 fragment TileClearOut oitTileClearFragment(QuadOutFS in [[stage_in]])
 {
 	TileClearOut out;
 	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
+	{
+		out.block.colors[i] = 0;
 		out.block.depths[i] = TILE_EMPTY_DEPTH;
+		out.block.seqs[i] = 0;
+	}
 	out.block.merged = 0;
 	return out;
 }
@@ -1083,7 +1086,7 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
 	{
 		const TileFragment f = tileGet(block, i);
-		if (f.depth < 0.0 || tileIsMerged(block, i))
+		if (tileEmpty(f.depth) || tileIsMerged(block, i))
 			continue;		// empty, or already blended: no shadow
 		const uint2 pp = trParams[(f.seq & 0x3FFFFFFFu) >> 17];
 		if (!getShadowEnable(pp))
@@ -1116,14 +1119,14 @@ fragment TileBlockOut oitTileTrModVolFragment(ModVolOut in [[stage_in]], TileOit
 	return out;
 }
 
-// Blend the pixel's fragments back to front over the opaque colour, and empty the list.
+// Blend the pixel's fragments back to front over the opaque colour. Only reads the tile memory, as in
+// Apple's sample: the next render pass starts with oitTileClearFragment.
 // The opaque colour is a plain colour attachment read: unlike Apple's sample, it's not put in raster order
 // group 0, which made it read black (the opaque polygons write it through the regular colour output, outside
 // that group).
 struct TileResolveOut
 {
 	float4 color [[color(0)]];
-	TileResetView block [[imageblock_data(TileOitBlock)]];
 };
 
 fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4 opaque [[color(0)]],
@@ -1136,8 +1139,8 @@ fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4
 	for (short i = TILE_OIT_LAYERS - 1; i >= 0; i--)	// farthest first
 	{
 		const TileFragment f = tileGet(block, (ushort)i);
-		if (f.depth < 0.0)
-			continue;		// empty
+		if (tileEmpty(f.depth))
+			continue;
 		if (tileIsMerged(block, (ushort)i))
 		{
 			const float4 D = unpack_snorm4x8_to_float(f.seq);
@@ -1187,9 +1190,6 @@ fragment TileResolveOut oitTileResolveFragment(QuadOutFS in [[stage_in]], float4
 	}
 	TileResolveOut out;
 	out.color = finalColor;
-	for (ushort i = 0; i < TILE_OIT_LAYERS; i++)
-		out.block.depths[i] = TILE_EMPTY_DEPTH;
-	out.block.merged = 0;
 	return out;
 }
 )MSL";

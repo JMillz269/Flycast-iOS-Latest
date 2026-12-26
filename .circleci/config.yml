@@ -34,8 +34,26 @@ jobs:
       - run:
           name: Fetch submodules and tags
           command: |
-            git submodule sync --recursive
-            git submodule update --init --recursive
+            # Only the submodules used by the iOS build, without their history. The others are for other platforms
+            # and some are huge (Spout, Windows only, is more than 500 MB).
+            git submodule sync
+            # GitHub mirror of FreeType. The commit is the same.
+            git config submodule.core/deps/freetype.url https://github.com/freetype/freetype.git
+            # Give up on a download that stalls for 30 s, and try again
+            export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=30
+            for name in asio freetype libchdr libjuice rcheevos tinygettext websocketpp; do
+              attempt=1
+              until git submodule update --init --recursive --depth 1 --progress -- "core/deps/$name"; do
+                if [ $attempt -ge 4 ]; then
+                  echo "Can't fetch $name"
+                  exit 1
+                fi
+                attempt=$((attempt + 1))
+                echo "Retrying $name (attempt $attempt)"
+                sleep 5
+              done
+            done
+            git submodule status | grep -v "^-"
             git fetch --tags --force || true
 
       # Same version scheme as upstream's CI artifacts (e.g. v2.6-12)

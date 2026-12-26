@@ -24,9 +24,29 @@
 #include "hw/maple/maple_if.h"
 #include "imgui_stdlib.h"
 #include "input/dreampotato.h"
+#include "oslib/jit.h"
 
 #ifdef GDB_SERVER
 #include "hw/mem/addrspace.h"
+#endif
+
+#if FEAT_SHREC != DYNAREC_NONE
+static void cpuModeRadioButton(const char *name, bool dynarec, bool cachedInterpreter, const char *help)
+{
+	{
+		DisabledScope scope(config::DynarecEnabled.isReadOnly() || config::CachedInterpreter.isReadOnly());
+		// CachedInterpreter doesn't matter if the dynarec is disabled
+		const bool selected = config::DynarecEnabled == dynarec
+				&& (!dynarec || FEAT_SHREC != DYNAREC_JIT || config::CachedInterpreter == cachedInterpreter);
+		if (ImGui::RadioButton(name, selected))
+		{
+			config::DynarecEnabled.set(dynarec);
+			config::CachedInterpreter.set(cachedInterpreter);
+		}
+	}
+	ImGui::SameLine();
+	ShowHelpMarker(help);
+}
 #endif
 
 static void gui_settings_advanced()
@@ -34,13 +54,18 @@ static void gui_settings_advanced()
 #if FEAT_SHREC != DYNAREC_NONE
     header(T("CPU Mode"));
     {
-		ImGui::Columns(2, "cpu_modes", false);
-		OptionRadioButton(T("Dynarec"), config::DynarecEnabled, true,
-				T("Use the dynamic recompiler. Recommended in most cases"));
-		ImGui::NextColumn();
-		OptionRadioButton(T("Interpreter"), config::DynarecEnabled, false,
+#if FEAT_SHREC == DYNAREC_JIT
+		cpuModeRadioButton(T("Dynarec"), true, false,
+				T("Use the dynamic recompiler. Recommended in most cases. The cached interpreter is used instead if this device doesn't allow it"));
+#endif
+		cpuModeRadioButton(T("Cached Interpreter"), true, true,
+				T("Fast interpreter that doesn't need JIT"));
+		cpuModeRadioButton(T("Interpreter"), false, false,
 				T("Use the interpreter. Very slow but may help in case of a dynarec problem"));
-		ImGui::Columns(1, nullptr, false);
+#if FEAT_SHREC == DYNAREC_JIT
+		if (config::DynarecEnabled && !config::CachedInterpreter && !jit::available())
+			ImGui::TextWrapped("%s", T("JIT isn't enabled for this app: the cached interpreter is used."));
+#endif
 
 		OptionSlider(T("SH4 Clock"), config::Sh4Clock, 100, 300,
 				T("Over/Underclock the main SH4 CPU. Default is 200 MHz. Other values may crash, freeze or trigger unexpected nuclear reactions."),

@@ -91,7 +91,7 @@ void gui_settings_about()
 			T("Unknown")
 #endif
 				);
-#ifdef TARGET_IPHONE
+#if defined(TARGET_IPHONE) && !defined(TARGET_NO_JIT)
 		const char *getIosJitStatus();
 		ImGui::Text(T("JIT Status: %s"), getIosJitStatus());
 #endif

@@ -656,6 +656,9 @@ void compile()
 
 void flush()
 {
+	if (ICache == nullptr)
+		// not in use
+		return;
 	icPtr = ICache;
 	arm7backend_flush();
 	verify(arm_compilecode != nullptr);
@@ -663,8 +666,14 @@ void flush()
 		EntryPoints[i] = arm_compilecode;
 }
 
-void init()
+bool init()
 {
+	if (ICache != nullptr)
+	{
+		// The recompiler wasn't in use for a while
+		flush();
+		return true;
+	}
 #if defined(FEAT_NO_RWX_PAGES)
 	bool rc = virtmem::prepare_jit_block(ARM7_TCB, ICacheSize, (void**)&ICache, &rx_offset);
 #elif defined(TARGET_IPHONE)
@@ -678,9 +687,15 @@ void init()
 #else
 	bool rc = virtmem::prepare_jit_block(ARM7_TCB, ICacheSize, (void**)&ICache);
 #endif
-	verify(rc);
+	if (!rc || ICache == nullptr)
+	{
+		ERROR_LOG(AICA_ARM, "ARM7 recompiler: can't allocate executable memory");
+		ICache = nullptr;
+		return false;
+	}
 
 	flush();
+	return true;
 }
 
 void term()
@@ -744,10 +759,7 @@ void *getMemOp(bool Load, bool Byte)
 	}
 }
 
-} // namespace recompiler
-
 // Run a timeslice of arm7
-
 void run(u32 samples)
 {
 	for (u32 i = 0; i < samples; i++)
@@ -755,16 +767,12 @@ void run(u32 samples)
 		if (Arm7Enabled)
 		{
 			arm_Reg[CYCL_CNT].I += ARM_CYCLES_PER_SAMPLE;
-			arm_mainloop(arm_Reg, recompiler::EntryPoints);
+			arm_mainloop(arm_Reg, EntryPoints);
 		}
 		timeStep();
 	}
 }
 
-void avoidRaceCondition()
-{
-	arm_Reg[CYCL_CNT].I = std::max((int)arm_Reg[CYCL_CNT].I, 50);
-}
-
+} // namespace recompiler
 } // namespace aica::arm
 #endif // FEAT_AREC != DYNAREC_NONE

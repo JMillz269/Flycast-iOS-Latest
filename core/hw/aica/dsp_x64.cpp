@@ -414,14 +414,16 @@ void recompile()
 	virtmem::jit_set_exec(pCodeBuffer, CodeBufferSize, true);
 }
 
-void recInit()
+bool recInit()
 {
 #ifdef FEAT_NO_RWX_PAGES
 	if (!virtmem::prepare_jit_block(CodeBuffer, CodeBufferSize, (void**)&pCodeBuffer, &rx_offset))
 #else
 	if (!virtmem::prepare_jit_block(CodeBuffer, CodeBufferSize, (void**)&pCodeBuffer))
 #endif
-		die("virtmem::prepare_jit_block failed in x64 dsp");
+		return false;
+
+	return true;
 }
 
 void recTerm()

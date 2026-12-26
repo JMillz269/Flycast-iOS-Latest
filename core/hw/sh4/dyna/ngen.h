@@ -133,12 +133,22 @@ public:
 		Instance = nullptr;
 	}
 	void Run() override;
+	void Start() override;
 	void ResetCache() override;
 	void Reset(bool hard) override;
 	void Init() override;
 	void Term() override;
 
 	void clear_temp_cache(bool full);
+	// true if blocks are recompiled to host code, false if they're interpreted
+	bool isJitActive() const;
+	// Called every second of emulated time by the emulation thread
+	void logCpuUsage();
 
 	static Sh4Recompiler *Instance;
+
+private:
+	void selectBackend();
+
+	bool inMainloop = false;
 };

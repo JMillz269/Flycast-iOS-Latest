@@ -377,10 +377,12 @@ void recompile()
 	}
 }
 
-void recInit()
+bool recInit()
 {
 	if (!virtmem::prepare_jit_block(CodeBuffer, CodeBufferSize, (void**)&pCodeBuffer))
-		die("mprotect failed in x86 dsp");
+		return false;
+
+	return true;
 }
 
 void recTerm()

@@ -425,7 +425,8 @@ protected:
 
 namespace recompiler {
 
-void init();
+bool init();
+void run(u32 samples);
 void term();
 void flush();
 void compile();

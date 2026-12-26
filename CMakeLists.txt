@@ -107,6 +107,7 @@ option(ENABLE_DC_PROFILER "Build with support for target machine (SH4) profiler"
 option(ENABLE_FC_PROFILER "Build with support for host app (Flycast) profiler" OFF)
 option(USE_DISCORD "Use Discord Presence API" OFF)
 option(USE_LIBCDIO "Use libcdio for CDROM access" OFF)
+option(NO_JIT "Build without the recompilers: uses the cached interpreter only and never generates code (iOS App Store)" OFF)
 
 if(IOS AND NOT LIBRETRO)
 	# iOS uses the native Metal renderer. The Vulkan renderer (which needed MoltenVK) isn't built.
@@ -334,6 +335,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 		$<$<BOOL:${APPLE}>:GL_SILENCE_DEPRECATION>
 		$<$<BOOL:${ENABLE_LOG}>:DEBUGFAST>
 		$<$<BOOL:${IOS}>:TARGET_IPHONE>
+		$<$<BOOL:${NO_JIT}>:TARGET_NO_JIT>
 		$<$<BOOL:${TARGET_MAC}>:TARGET_MAC>
 		$<$<BOOL:${IOS}>:GLES>
 		$<$<BOOL:${IOS}>:GLES3>
@@ -1324,19 +1326,21 @@ if(NOT LIBRETRO)
 		string(REGEX MATCH "^[^-]+" TAG_VERSION ${GIT_VERSION})
 		if(IOS)
 			set_property(TARGET ${PROJECT_NAME} PROPERTY XCODE_ATTRIBUTE_SWIFT_VERSION "5.0")
-			add_subdirectory(shell/apple/emulator-ios/AltKit)
-			target_link_libraries(${PROJECT_NAME} PRIVATE AltKit)
+			if(NOT NO_JIT)
+				add_subdirectory(shell/apple/emulator-ios/AltKit)
+				target_link_libraries(${PROJECT_NAME} PRIVATE AltKit)
 
-			# TXM JIT support (iOS 26+): dual-mapped JIT pool managed with lwmem
-			target_sources(${PROJECT_NAME} PRIVATE
-					ios_jit_manager.h
-					ios_jit_manager.m
-					lwmem.c
-					lwmem_sys_apple.c)
-			target_include_directories(${PROJECT_NAME} PRIVATE
-					${CMAKE_CURRENT_SOURCE_DIR}
-					${CMAKE_CURRENT_SOURCE_DIR}/lwmem
-					${CMAKE_CURRENT_SOURCE_DIR}/lwmem/src/include)
+				# TXM JIT support (iOS 26+): dual-mapped JIT pool managed with lwmem
+				target_sources(${PROJECT_NAME} PRIVATE
+						ios_jit_manager.h
+						ios_jit_manager.m
+						lwmem.c
+						lwmem_sys_apple.c)
+				target_include_directories(${PROJECT_NAME} PRIVATE
+						${CMAKE_CURRENT_SOURCE_DIR}
+						${CMAKE_CURRENT_SOURCE_DIR}/lwmem
+						${CMAKE_CURRENT_SOURCE_DIR}/lwmem/src/include)
+			endif()
 
 			target_sources(${PROJECT_NAME} PRIVATE
 					shell/apple/common/http_client.mm

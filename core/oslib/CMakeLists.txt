@@ -4,6 +4,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         host_context.h
         i18n.cpp
         i18n.h
+        jit.cpp
+        jit.h
         oslib.h
         resources.cpp
         resources.h

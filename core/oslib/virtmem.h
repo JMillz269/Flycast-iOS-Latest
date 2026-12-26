@@ -63,7 +63,7 @@ bool region_lock(void *start, std::size_t len);
 bool region_unlock(void *start, std::size_t len);
 bool region_set_exec(void *start, std::size_t len);
 
-#ifdef TARGET_IPHONE
+#if defined(TARGET_IPHONE) && !defined(TARGET_NO_JIT)
 // True when JIT code lives in the iOS TXM dual-mapped pool (nothing to mprotect)
 bool txm_jit_active();
 #endif

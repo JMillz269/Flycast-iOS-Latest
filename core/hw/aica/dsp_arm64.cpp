@@ -441,7 +441,7 @@ void recompile()
 	JITWriteProtect(true);
 }
 
-void recInit()
+bool recInit()
 {
 #if defined(FEAT_NO_RWX_PAGES)
 	bool rc = virtmem::prepare_jit_block(DynCode, CodeSize, (void**)&pCodeBuffer, &rx_offset);
@@ -456,13 +456,16 @@ void recInit()
 #else
 	bool rc = virtmem::prepare_jit_block(DynCode, CodeSize, (void**)&pCodeBuffer);
 #endif
-	verify(rc);
+	if (!rc)
+		return false;
 #if defined(TARGET_IPHONE)
 	// with TXM pCodeBuffer is the RW alias and the DSP runs through the RX mapping
 	DynCode = pCodeBuffer + rx_offset;
 #elif defined(TARGET_ARM_MAC)
 	DynCode = pCodeBuffer;
 #endif
+
+	return true;
 }
 
 

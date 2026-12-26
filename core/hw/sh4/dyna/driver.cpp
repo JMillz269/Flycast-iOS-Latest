@@ -1,4 +1,5 @@
 #include "types.h"
+#include <ctime>
 #include <unordered_set>
 
 #include "hw/sh4/sh4_interpreter.h"
@@ -11,6 +12,11 @@
 #include "blockmanager.h"
 #include "ngen.h"
 #include "decoder.h"
+#include "cached_interp.h"
+#include "cfg/option.h"
+#include "oslib/i18n.h"
+#include "oslib/jit.h"
+#include "oslib/oslib.h"
 #include "oslib/virtmem.h"
 
 #if FEAT_SHREC != DYNAREC_NONE
@@ -18,11 +24,21 @@
 constexpr u32 CODE_SIZE = 10_MB;
 constexpr u32 TEMP_CODE_SIZE = 1_MB;
 constexpr u32 FULL_SIZE = CODE_SIZE + TEMP_CODE_SIZE;
+#if FEAT_SHREC == DYNAREC_JIT
 DECLARE_CODE_CACHE(SH4_TCB, FULL_SIZE)
+#endif
 
+// Current code cache
 static u8* CodeCache;
 static u8* TempCodeCache;
 ptrdiff_t cc_rx_offset;
+
+// Recompiler for this CPU, if any
+static Sh4Dynarec *jitDynarec;
+static u8 *jitCodeCache;
+static ptrdiff_t jitRxOffset;
+// The cached interpreter's "code" is regular data
+static u8 *interpCodeCache;
 
 static std::unordered_set<u32> smc_hotspots;
 
@@ -85,6 +101,15 @@ void Sh4Recompiler::ResetCache()
 	clear_temp_cache(true);
 }
 
+void Sh4Recompiler::Start()
+{
+	// The user might have changed the cpu mode, or JIT might have been enabled since the last time.
+	// Must be done before setting CpuRunning. The arm64 recompiler also calls this while running to restart itself.
+	if (!inMainloop)
+		selectBackend();
+	super::Start();
+}
+
 void Sh4Recompiler::Run()
 {
 	getContext()->restoreHostRoundingMode();
@@ -93,7 +118,14 @@ void Sh4Recompiler::Run()
 	INFO_LOG(DYNAREC, "cntx // fpcb offset: %td // pc offset: %td // pc %08X", (u8*)p_sh4rcb->fpcb - sh4_dyna_rcb,
 			(u8*)&getContext()->pc - sh4_dyna_rcb, getContext()->pc);
 	
-	sh4Dynarec->mainloop(sh4_dyna_rcb);
+	inMainloop = true;
+	try {
+		sh4Dynarec->mainloop(sh4_dyna_rcb);
+	} catch (...) {
+		inMainloop = false;
+		throw;
+	}
+	inMainloop = false;
 
 	getContext()->CpuRunning = false;
 }
@@ -335,8 +367,11 @@ void Sh4Recompiler::Reset(bool hard)
 {
 	super::Reset(hard);
 	if (hard)
+	{
+		selectBackend();
 		// in case ram base has changed
 		sh4Dynarec->init(*getContext(), codeBuffer);
+	}
 	ResetCache();
 	if (hard)
 		bm_Reset();
@@ -351,48 +386,142 @@ void Sh4Recompiler::Init()
 	if (addrspace::virtmemEnabled())
 		verify(&mem_b[0] == ((u8*)getContext()->sq_buffer + sizeof(Sh4Context) + 0x0C000000));
 
-	// Call the platform-specific magic to make the pages RWX
 	CodeCache = nullptr;
-	cc_rx_offset = 0;
-#if defined(FEAT_NO_RWX_PAGES)
-	bool rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&CodeCache, &cc_rx_offset);
-#elif defined(TARGET_IPHONE)
+	selectBackend();
+}
+
+#if FEAT_SHREC == DYNAREC_JIT
+static bool allocJitCodeCache()
+{
+	if (jitCodeCache != nullptr)
+		return true;
+	// Call the platform-specific magic to make the pages RWX
+	jitRxOffset = 0;
 	bool rc;
+#if defined(FEAT_NO_RWX_PAGES)
+	rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&jitCodeCache, &jitRxOffset);
+#elif defined(TARGET_IPHONE)
 	if (virtmem::txm_jit_active())
 		// TXM: code is written through the RW alias and executed through the RX one
-		rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&CodeCache, &cc_rx_offset);
+		rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&jitCodeCache, &jitRxOffset);
 	else
-		rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&CodeCache);
+		rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&jitCodeCache);
 #else
-	bool rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&CodeCache);
+	rc = virtmem::prepare_jit_block(SH4_TCB, FULL_SIZE, (void**)&jitCodeCache);
 #endif
-	verify(rc);
+	if (!rc || jitCodeCache == nullptr)
+	{
+		ERROR_LOG(DYNAREC, "Can't allocate executable memory");
+		jitCodeCache = nullptr;
+		return false;
+	}
+	return true;
+}
+
+static void freeJitCodeCache()
+{
+	if (jitCodeCache == nullptr)
+		return;
+#if defined(FEAT_NO_RWX_PAGES)
+	virtmem::release_jit_block(jitCodeCache, jitCodeCache + jitRxOffset, FULL_SIZE);
+#elif defined(TARGET_IPHONE)
+	if (virtmem::txm_jit_active())
+		virtmem::release_jit_block(jitCodeCache, jitCodeCache + jitRxOffset, FULL_SIZE);
+	else if (jitCodeCache != SH4_TCB)
+		virtmem::release_jit_block(jitCodeCache, FULL_SIZE);
+#else
+	if (jitCodeCache != SH4_TCB)
+		virtmem::release_jit_block(jitCodeCache, FULL_SIZE);
+#endif
+	jitCodeCache = nullptr;
+}
+#else
+static bool allocJitCodeCache() { return false; }
+static void freeJitCodeCache() {}
+#endif
+
+// Select what runs the blocks: the recompiler or the cached interpreter
+void Sh4Recompiler::selectBackend()
+{
+	static bool jitFailed;
+	bool useJit = jitDynarec != nullptr && jit::enabled() && !jitFailed;
+	if (useJit && !allocJitCodeCache())
+	{
+		jitFailed = true;
+		useJit = false;
+	}
+	Sh4Dynarec *backend = useJit ? jitDynarec : getSh4CachedInterpreter();
+	if (CodeCache != nullptr && backend == sh4Dynarec)
+		return;
+
+	if (CodeCache != nullptr)
+		// Get rid of the existing blocks while their code cache is still in use
+		ResetCache();
+	if (useJit)
+	{
+		CodeCache = jitCodeCache;
+		cc_rx_offset = jitRxOffset;
+	}
+	else
+	{
+		if (interpCodeCache == nullptr)
+			interpCodeCache = (u8 *)allocAligned(PAGE_SIZE, FULL_SIZE);
+		CodeCache = interpCodeCache;
+		cc_rx_offset = 0;
+	}
 	// Ensure the pointer returned is non-null
 	verify(CodeCache != nullptr);
-
 	TempCodeCache = CodeCache + CODE_SIZE;
+	NOTICE_LOG(DYNAREC, "SH4: using the %s", useJit ? "recompiler" : "cached interpreter");
+	if (jitDynarec != nullptr && !useJit && config::DynarecEnabled && !config::CachedInterpreter)
+	{
+		static bool notified;
+		if (!notified)
+			os_notify(i18n::T("JIT isn't enabled: using the cached interpreter"), 5000);
+		notified = true;
+	}
+
+	sh4Dynarec = backend;
+	ngen_FailedToFindBlock = &ngen_FailedToFindBlock_internal;
 	sh4Dynarec->init(*getContext(), codeBuffer);
-	bm_ResetCache();
+	ResetCache();
+}
+
+bool Sh4Recompiler::isJitActive() const {
+	return CodeCache != nullptr && sh4Dynarec == jitDynarec;
+}
+
+void Sh4Recompiler::logCpuUsage()
+{
+#if defined(__APPLE__) || defined(__linux__)
+	constexpr int PERIOD = 10;
+	static int count;
+	static u64 lastTime;
+	if (!inMainloop || ++count < PERIOD)
+		return;
+	count = 0;
+	timespec ts;
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+		return;
+	const u64 now = (u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	// The time restarts from 0 with each new thread
+	if (lastTime != 0 && now > lastTime)
+		// 100% means that a whole core is needed to run at full speed
+		NOTICE_LOG(DYNAREC, "SH4 %s: the emulation thread needs %d%% of a CPU core", isJitActive() ? "recompiler" : "cached interpreter",
+				(int)((now - lastTime) / (PERIOD * 10)));
+	lastTime = now;
+#endif
 }
 
 void Sh4Recompiler::Term()
 {
 	INFO_LOG(DYNAREC, "Sh4Recompiler::Term");
-#if defined(FEAT_NO_RWX_PAGES)
-	if (CodeCache != nullptr)
-		virtmem::release_jit_block(CodeCache, (u8 *)CodeCache + cc_rx_offset, FULL_SIZE);
-#elif defined(TARGET_IPHONE)
-	if (CodeCache != nullptr)
+	freeJitCodeCache();
+	if (interpCodeCache != nullptr)
 	{
-		if (virtmem::txm_jit_active())
-			virtmem::release_jit_block(CodeCache, (u8 *)CodeCache + cc_rx_offset, FULL_SIZE);
-		else if (CodeCache != SH4_TCB)
-			virtmem::release_jit_block(CodeCache, FULL_SIZE);
+		freeAligned(interpCodeCache);
+		interpCodeCache = nullptr;
 	}
-#else
-	if (CodeCache != nullptr && CodeCache != SH4_TCB)
-		virtmem::release_jit_block(CodeCache, FULL_SIZE);
-#endif
 	CodeCache = nullptr;
 	TempCodeCache = nullptr;
 	bm_Term();
@@ -401,6 +530,12 @@ void Sh4Recompiler::Term()
 
 Sh4Executor *Get_Sh4Recompiler()
 {
+	if (sh4Dynarec == nullptr)
+		// no recompiler
+		sh4Dynarec = getSh4CachedInterpreter();
+	else if (jitDynarec == nullptr && sh4Dynarec != getSh4CachedInterpreter())
+		// set by the recompiler when the app starts
+		jitDynarec = sh4Dynarec;
 	return new Sh4Recompiler();
 }
 

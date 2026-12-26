@@ -63,10 +63,14 @@ void term();
 void step();
 void writeProg(u32 addr);
 
-void recInit();
+// Recompiler
+bool recInit();
 void recTerm();
 void runStep();
 void recompile();
+// Interpreter
+void interpreterDecode();
+void interpreterStep();
 
 struct Instruction
 {

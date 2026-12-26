@@ -350,6 +350,7 @@ using OptionString = Option<std::string>;
 // Dynarec
 
 extern Option<bool> DynarecEnabled;
+extern Option<bool> CachedInterpreter;	// instead of the recompilers. Ignored if DynarecEnabled is false
 #ifndef LIBRETRO
 extern Option<int> Sh4Clock;
 #endif

@@ -1,6 +1,8 @@
 target_sources(${PROJECT_NAME} PRIVATE
         dyna/blockmanager.cpp
         dyna/blockmanager.h
+        dyna/cached_interp.cpp
+        dyna/cached_interp.h
         dyna/decoder.cpp
         dyna/decoder.h
         dyna/decoder_opcodes.h

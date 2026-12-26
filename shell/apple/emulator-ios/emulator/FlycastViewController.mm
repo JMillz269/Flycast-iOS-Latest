@@ -47,7 +47,9 @@
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
 
+#ifndef TARGET_NO_JIT
 #import "AltKit-Swift.h"
+#endif
 
 // Renderers that present on the CAMetalLayer view (the native Metal renderer; Vulkan when built, e.g. on MoltenVK)
 static inline bool usesMetalView(RenderType type) {
@@ -68,8 +70,10 @@ static inline int renderApiOf(RenderType type) {
 }
 @end
 
+#ifndef TARGET_NO_JIT
 static std::string iosJitStatus;
 static bool iosJitAuthorized;
+#endif
 static __unsafe_unretained FlycastViewController *flycastViewController;
 
 std::map<GCController *, std::shared_ptr<IOSGamepad>> IOSGamepad::controllers;
@@ -378,7 +382,9 @@ static void updateAudioSession(Event event, void *)
 #endif
 	mainui_init();
 
+#ifndef TARGET_NO_JIT
 	[self altKitStart];
+#endif
 }
 
 - (BOOL)prefersStatusBarHidden
@@ -420,6 +426,7 @@ static void updateAudioSession(Event event, void *)
     }
 }
 
+#ifndef TARGET_NO_JIT
 //
 // JIT detection code from ppsspp by Henrik Rydgård and contributors
 // https://github.com/hrydgard/ppsspp
@@ -548,6 +555,7 @@ bool checkTryDebug()
 	});
 	nw_path_monitor_start(self.monitor);
 }
+#endif	// !TARGET_NO_JIT
 
 - (void)viewSafeAreaInsetsDidChange
 {
@@ -875,6 +883,7 @@ void pickIosFile()
 //	[flycastViewController pickIosFile];
 }
 
+#ifndef TARGET_NO_JIT
 const char *getIosJitStatus()
 {
 	static u64 lastCheckTime;
@@ -885,6 +894,7 @@ const char *getIosJitStatus()
 	}
 	return iosJitStatus.c_str();
 }
+#endif
 
 namespace vgamepad
 {

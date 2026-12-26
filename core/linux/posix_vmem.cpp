@@ -73,6 +73,7 @@ bool region_unlock(void *start, size_t len)
 	return true;
 }
 
+#ifndef TARGET_NO_JIT
 bool region_set_exec(void *start, size_t len)
 {
 	size_t inpage = (uintptr_t)start & PAGE_MASK;
@@ -87,6 +88,7 @@ bool region_set_exec(void *start, size_t len)
 	}
 	return true;
 }
+#endif
 
 static void *mem_region_reserve(void *start, size_t len)
 {
@@ -249,6 +251,7 @@ void create_mappings(const Mapping *vmem_maps, unsigned nummaps) {
 
 } // namespace virtmem
 
+#ifndef TARGET_NO_JIT
 #ifdef TARGET_IPHONE
 #include "ios_jit_manager.h"
 #include <mach/mach.h>
@@ -563,6 +566,7 @@ void release_jit_block(void *code_area1, void *code_area2, size_t size)
 }
 
 } // namespace virtmem
+#endif // !TARGET_NO_JIT
 
 #endif // !__SWITCH__
 

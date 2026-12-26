@@ -1,6 +1,7 @@
 #include "arm7.h"
 #include "arm_mem.h"
 #include "arm7_rec.h"
+#include "oslib/jit.h"
 
 namespace aica::arm
 {
@@ -52,42 +53,67 @@ static void CPUUndefinedException();
 //
 // ARM7 interpreter
 //
-int arm7ClockTicks;
+int arm7ClockTicks;		// not used anymore, only for save states
 
-#if FEAT_AREC == DYNAREC_NONE
-
+// Uses the same cycle counter as the recompiler (number of cycles left to run) since we can switch between the two
 static void runInterpreter(u32 CycleCount)
 {
 	if (!Arm7Enabled)
 		return;
 
-	arm7ClockTicks -= CycleCount;
-	while (arm7ClockTicks < 0)
+	int clockTicks = -(int)(reg[CYCL_CNT].I + CycleCount);
+	while (clockTicks < 0)
 	{
 		if (reg[INTR_PEND].I)
 			CPUFiq();
 
 		reg[15].I = armNextPC + 8;
 
-		int& clockTicks = arm7ClockTicks;
 		#include "arm-new.h"
 	}
+	reg[CYCL_CNT].I = -clockTicks;
 }
 
-void avoidRaceCondition()
+#if FEAT_AREC != DYNAREC_NONE
+// Is the recompiler used? If not, it's because generating code isn't allowed or because the user disabled it.
+static bool recompilerActive;
+
+static bool selectRecompiler()
 {
-	arm7ClockTicks = std::min(arm7ClockTicks, -50);
+	static bool failed;
+	const bool wanted = jit::enabled() && !failed;
+	if (wanted != recompilerActive)
+	{
+		recompilerActive = wanted && recompiler::init();
+		if (wanted && !recompilerActive)
+			failed = true;
+		NOTICE_LOG(AICA_ARM, "ARM7: using the %s", recompilerActive ? "recompiler" : "interpreter");
+	}
+	return recompilerActive;
 }
+#endif
 
+// Run a timeslice of arm7
 void run(u32 samples)
 {
+#if FEAT_AREC != DYNAREC_NONE
+	if (selectRecompiler())
+	{
+		recompiler::run(samples);
+		return;
+	}
+#endif
 	for (u32 i = 0; i < samples; i++)
 	{
 		runInterpreter(ARM_CYCLES_PER_SAMPLE);
 		timeStep();
 	}
 }
-#endif
+
+void avoidRaceCondition()
+{
+	reg[CYCL_CNT].I = std::max((int)reg[CYCL_CNT].I, 50);
+}
 
 void staticInit()
 {
@@ -106,7 +132,7 @@ OnLoad _staticInit(staticInit);
 void init()
 {
 #if FEAT_AREC != DYNAREC_NONE
-	recompiler::init();
+	selectRecompiler();
 #endif
 	reset();
 }
@@ -115,6 +141,7 @@ void term()
 {
 #if FEAT_AREC != DYNAREC_NONE
 	recompiler::term();
+	recompilerActive = false;
 #endif
 }
 

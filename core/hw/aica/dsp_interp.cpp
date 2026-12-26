@@ -6,217 +6,276 @@
 //
 
 #include "build.h"
-
-#if FEAT_DSPREC != DYNAREC_JIT
-
 #include "dsp.h"
 #include "aica.h"
 #include "aica_if.h"
 
-namespace aica
+#include <algorithm>
+
+namespace aica::dsp
 {
 
-namespace dsp
-{
+// Used when the recompiler isn't available.
+// The program is decoded once when it changes, then executed for each sample.
 
-void runStep()
+struct Step
 {
-	if (state.stopped)
-		return;
+	enum : u16 {
+		Nop = 1 << 0,		// empty instruction
+		InputUsed = 1 << 1,
+		Iwt = 1 << 2,
+		Zero = 1 << 3,
+		BSel = 1 << 4,
+		NegB = 1 << 5,
+		XSel = 1 << 6,
+		Yrl = 1 << 7,
+		Shifted2x = 1 << 8,
+		Saturate = 1 << 9,
+		// Less common, all tested at once
+		Twt = 1 << 10,
+		Frcl = 1 << 11,
+		Mwt = 1 << 12,
+		Mrd = 1 << 13,
+		Adrl = 1 << 14,
+		Ewt = 1 << 15,
+		Output = Twt | Frcl | Mwt | Mrd | Adrl | Ewt,
+	};
+	u16 flags;
+	u8 tra;
+	u8 twa;
+	const s32 *input;
+	u8 inputShift;
+	u8 ysel;
+	u8 iwa;
+	u8 ewa;
+	u8 masa;
+	bool shift3;
+	bool table;
+	bool adreb;
+	bool nxadr;
+};
 
+static Step steps[128];
+static u32 stepCount;
+
+void interpreterDecode()
+{
+	static const s32 zero = 0;
+
+	stepCount = 0;
+	for (u32 i = 0; i < std::size(steps); i++)
+	{
+		const u32 *mpro = &DSPData->MPRO[i * 4];
+		Step& step = steps[i];
+		step = {};
+		if (mpro[0] == 0 && mpro[1] == 0 && mpro[2] == 0 && mpro[3] == 0)
+		{
+			step.flags = Step::Nop;
+			continue;
+		}
+		Instruction op;
+		DecodeInst(mpro, &op);
+
+		step.tra = op.TRA;
+		step.twa = op.TWA;
+		if (op.IRA <= 0x1f) {
+			step.input = &state.MEMS[op.IRA];
+		}
+		else if (op.IRA <= 0x2F) {
+			step.input = &state.MIXS[op.IRA - 0x20];			// MIXS is 20 bit
+			step.inputShift = 4;
+		}
+		else if (op.IRA <= 0x31) {
+			step.input = (const s32 *)&DSPData->EXTS[op.IRA - 0x30];	// EXTS is 16 bits
+			step.inputShift = 8;
+		}
+		else {
+			step.input = &zero;
+		}
+		step.ysel = op.YSEL;
+		step.iwa = op.IWA;
+		step.ewa = op.EWA;
+		step.masa = op.MASA;
+		step.shift3 = op.SHIFT == 3;
+		step.table = op.TABLE;
+		step.adreb = op.ADREB;
+		step.nxadr = op.NXADR;
+
+		u32 flags = 0;
+		if (op.XSEL || op.YRL || (op.ADRL && op.SHIFT != 3))
+			flags |= Step::InputUsed;
+		if (op.IWT)
+			flags |= Step::Iwt;
+		if (op.ZERO)
+			flags |= Step::Zero;
+		if (op.BSEL)
+			flags |= Step::BSel;
+		if (op.NEGB)
+			flags |= Step::NegB;
+		if (op.XSEL)
+			flags |= Step::XSel;
+		if (op.YRL)
+			flags |= Step::Yrl;
+		if (op.SHIFT == 1 || op.SHIFT == 2)
+			flags |= Step::Shifted2x;
+		if (op.SHIFT < 2)
+			flags |= Step::Saturate;
+		if (op.TWT)
+			flags |= Step::Twt;
+		if (op.FRCL)
+			flags |= Step::Frcl;
+		if (i & 1)
+		{
+			// memory only allowed on odd. DoA inserts NOPs on even
+			if (op.MWT)
+				flags |= Step::Mwt;
+			if (op.MRD)
+				flags |= Step::Mrd;
+		}
+		if (op.ADRL)
+			flags |= Step::Adrl;
+		if (op.EWT)
+			flags |= Step::Ewt;
+		step.flags = flags;
+		if (flags & (Step::Iwt | Step::Twt | Step::Mwt | Step::Mrd | Step::Ewt))
+			// Whatever is after the last step that has a lasting effect can be ignored
+			stepCount = i + 1;
+	}
+}
+
+static inline u16 pack(s32 val)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	// Same as PACK() without the loop
+	const u32 sign = (val >> 23) & 1;
+	const u32 temp = ((u32)val ^ ((u32)val << 1)) & 0xFFFFFF;
+	const u32 exponent = std::min(__builtin_clz(temp | 1) - 8, 12);
+	const u32 mantissa = ((s32)((u32)val << std::min(exponent, 11u)) >> 11) & 0x7FF;
+
+	return (u16)((sign << 15) | (exponent << 11) | mantissa);
+#else
+	return PACK(val);
+#endif
+}
+
+void interpreterStep()
+{
 	s32 ACC = 0;		//26 bit
-	s32 SHIFTED = 0;	//24 bit
-	s32 X = 0;			//24 bit
-	s32 Y = 0;			//13 bit
-	s32 B = 0;			//26 bit
-	s32 INPUTS = 0;		//24 bit
-	s32 MEMVAL[4] = {0};
+	// Values read in the last steps are used by the first steps of the next sample
+	int (&MEMVAL)[4] = state.MEMVAL;
 	s32 FRC_REG = 0;	//13 bit
 	s32 Y_REG = 0;		//24 bit
 	u32 ADRS_REG = 0;	//13 bit
+	const u32 MDEC_CT = state.MDEC_CT;
 
-	for (int step = 0; step < 128; ++step)
+	for (u32 i = 0; i < stepCount; i++)
 	{
-		u32 *IPtr = DSPData->MPRO + step * 4;
+		const Step& step = steps[i];
+		const u32 flags = step.flags;
 
-		if (IPtr[0] == 0 && IPtr[1] == 0 && IPtr[2] == 0 && IPtr[3] == 0)
+		if (flags & Step::Nop)
 		{
 			// Empty instruction shortcut
-			X = state.TEMP[state.MDEC_CT & 0x7F];
-			Y = FRC_REG;
-
-			ACC = (((s64)X * (s64)Y) >> 12) + X;
-
+			const s32 X = state.TEMP[MDEC_CT & 0x7F];
+			ACC = (((s64)X * (s64)FRC_REG) >> 12) + X;
 			continue;
 		}
 
-		u32 TRA = (IPtr[0] >> 9) & 0x7F;
-		bool TWT = IPtr[0] & 0x100;
-
-		bool XSEL = IPtr[1] & 0x8000;
-		u32 YSEL = (IPtr[1] >> 13) & 3;
-		u32 IRA = (IPtr[1] >> 7) & 0x3F;
-		bool IWT = IPtr[1] & 0x40;
-
-		bool EWT = IPtr[2] & 0x1000;
-		bool ADRL = IPtr[2] & 0x80;
-		bool FRCL = IPtr[2] & 0x40;
-		u32 SHIFT = (IPtr[2] >> 4) & 3;
-		bool YRL = IPtr[2] & 8;
-		bool NEGB = IPtr[2] & 4;
-		bool ZERO = IPtr[2] & 2;
-		bool BSEL = IPtr[2] & 1;
-
-		u32 COEF = step;
-
 		// operations are done at 24 bit precision
 
-		// INPUTS RW
-		if (IRA <= 0x1f)
-			INPUTS = state.MEMS[IRA];
-		else if (IRA <= 0x2F)
-			INPUTS = state.MIXS[IRA - 0x20] << 4;		// MIXS is 20 bit
-		else if (IRA <= 0x31)
-			INPUTS = DSPData->EXTS[IRA - 0x30] << 8;	// EXTS is 16 bits
-		else
-			INPUTS = 0;
+		s32 INPUTS = 0;		//24 bit
+		if (flags & Step::InputUsed)
+			INPUTS = *step.input << step.inputShift;
 
-		if (IWT)
-		{
-			u32 IWA = (IPtr[1] >> 1) & 0x1F;
-			state.MEMS[IWA] = MEMVAL[step & 3];	// MEMVAL was selected in previous MRD
-		}
+		if (flags & Step::Iwt)
+			state.MEMS[step.iwa] = MEMVAL[i & 3];	// MEMVAL was selected in previous MRD
 
 		// Operand sel
-		// B
-		if (!ZERO)
+		const s32 TEMP = state.TEMP[(step.tra + MDEC_CT) & 0x7F];
+		s32 B = 0;			//26 bit
+		if (!(flags & Step::Zero))
 		{
-			if (BSEL)
-				B = ACC;
-			else
-				B = state.TEMP[(TRA + state.MDEC_CT) & 0x7F];
-			if (NEGB)
+			B = flags & Step::BSel ? ACC : TEMP;
+			if (flags & Step::NegB)
 				B = -B;
 		}
-		else
+
+		const s32 X = flags & Step::XSel ? INPUTS : TEMP;	//24 bit
+
+		s32 Y;				//13 bit
+		switch (step.ysel)
 		{
-			B = 0;
+		case 0:
+			Y = FRC_REG;
+			break;
+		case 1:
+			Y = ((s32)(s16)DSPData->COEF[i]) >> 3;	//COEF is 16 bits
+			break;
+		case 2:
+			Y = Y_REG >> 11;
+			break;
+		default:
+			Y = (Y_REG >> 4) & 0x0FFF;
+			break;
 		}
 
-		// X
-		if (XSEL)
-			X = INPUTS;
-		else
-			X = state.TEMP[(TRA + state.MDEC_CT) & 0x7F];
-
-		// Y
-		if (YSEL == 0)
-			Y = FRC_REG;
-		else if (YSEL == 1)
-			Y = ((s32)(s16)DSPData->COEF[COEF]) >> 3;	//COEF is 16 bits
-		else if (YSEL == 2)
-			Y = Y_REG >> 11;
-		else if (YSEL == 3)
-			Y = (Y_REG >> 4) & 0x0FFF;
-
-		if (YRL)
+		if (flags & Step::Yrl)
 			Y_REG = INPUTS;
 
 		// Shifter
 		// There's a 1-step delay at the output of the X*Y + B adder. So we use the ACC value from the previous step.
-		if (SHIFT == 0 || SHIFT == 3)
-			SHIFTED = ACC;
-		else
-			SHIFTED = ACC << 1;		// x2 scale
-
-		if (SHIFT < 2)
-			SHIFTED = std::min(std::max(SHIFTED, -0x00800000), 0x007FFFFF);
+		const s32 prevACC = ACC;
 
 		// ACCUM
 		ACC = (((s64)X * (s64)Y) >> 12) + B;
 
-		if (TWT)
-		{
-			u32 TWA = (IPtr[0] >> 1) & 0x7F;
-			state.TEMP[(TWA + state.MDEC_CT) & 0x7F] = SHIFTED;
-		}
+		if (!(flags & Step::Output))
+			continue;
 
-		if (FRCL)
-		{
-			if (SHIFT == 3)
-				FRC_REG = SHIFTED & 0x0FFF;
-			else
-				FRC_REG = SHIFTED >> 11;
-		}
+		s32 SHIFTED = flags & Step::Shifted2x ? (s32)((u32)prevACC << 1) : prevACC;		//24 bit
+		if (flags & Step::Saturate)
+			SHIFTED = std::min(std::max(SHIFTED, -0x00800000), 0x007FFFFF);
 
-		if (step & 1)
-		{
-			bool MWT = IPtr[2] & 0x4000;
-			bool MRD = IPtr[2] & 0x2000;
+		if (flags & Step::Twt)
+			state.TEMP[(step.twa + MDEC_CT) & 0x7F] = SHIFTED;
 
-			if (MRD || MWT)
+		if (flags & Step::Frcl)
+			FRC_REG = step.shift3 ? SHIFTED & 0x0FFF : SHIFTED >> 11;
+
+		if (flags & (Step::Mrd | Step::Mwt))
+		{
+			u32 ADDR = DSPData->MADRS[step.masa];
+			if (step.adreb)
+				ADDR += ADRS_REG & 0x0FFF;
+			if (step.nxadr)
+				ADDR++;
+			if (!step.table)
 			{
-				bool TABLE = IPtr[2] & 0x8000;
-
-				//bool NOFL = IPtr[3] & 0x8000;
-				//verify(!NOFL);
-				u32 MASA = (IPtr[3] >> 9) & 0x3f;
-				bool ADREB = IPtr[3] & 0x100;
-				bool NXADR = IPtr[3] & 0x80;
-
-				u32 ADDR = DSPData->MADRS[MASA];
-				if (ADREB)
-					ADDR += ADRS_REG & 0x0FFF;
-				if (NXADR)
-					ADDR++;
-				if (!TABLE)
-				{
-					ADDR += state.MDEC_CT;
-					ADDR &= state.RBL;		// RBL is ring buffer length - 1
-				}
-				else
-					ADDR &= 0xFFFF;
-
-				ADDR <<= 1;					// Word -> byte address
-				ADDR += state.RBP;			// RBP is already a byte address
-				if (MRD)			// memory only allowed on odd. DoA inserts NOPs on even
-				{
-					//if (NOFL)
-					//	MEMVAL[(step + 2) & 3] = (*(s16 *)&aica_ram[ADDR]) << 8;
-					//else
-						MEMVAL[(step + 2) & 3] = UNPACK(*(u16 *)&aica_ram[ADDR & ARAM_MASK]);
-				}
-				if (MWT)
-				{
-					// FIXME We should wait for the next step to copy stuff to SRAM (same as read)
-					//if (NOFL)
-					//	*(s16 *)&aica_ram[ADDR] = SHIFTED >> 8;
-					//else
-						*(u16 *)&aica_ram[ADDR & ARAM_MASK] = PACK(SHIFTED);
-				}
+				ADDR += MDEC_CT;
+				ADDR &= state.RBL;		// RBL is ring buffer length - 1
 			}
-		}
-
-		if (ADRL)
-		{
-			if (SHIFT == 3)
-				ADRS_REG = SHIFTED >> 12;
 			else
-				ADRS_REG = INPUTS >> 16;
+				ADDR &= 0xFFFF;
+
+			ADDR <<= 1;					// Word -> byte address
+			ADDR += state.RBP;			// RBP is already a byte address
+			u16 *mem = (u16 *)&aica_ram[ADDR & ARAM_MASK];
+			if (flags & Step::Mrd)
+				MEMVAL[(i + 2) & 3] = UNPACK(*mem);
+			if (flags & Step::Mwt)
+				// FIXME We should wait for the next step to copy stuff to SRAM (same as read)
+				*mem = pack(SHIFTED);
 		}
 
-		if (EWT)
-		{
-			u32 EWA = (IPtr[2] >> 8) & 0x0F;
-			DSPData->EFREG[EWA] = SHIFTED >> 8;
-		}
+		if (flags & Step::Adrl)
+			ADRS_REG = step.shift3 ? SHIFTED >> 12 : INPUTS >> 16;
 
+		if (flags & Step::Ewt)
+			DSPData->EFREG[step.ewa] = SHIFTED >> 8;
 	}
 	--state.MDEC_CT;
 	if (state.MDEC_CT == 0)
 		state.MDEC_CT = state.RBL + 1;		// RBL is ring buffer length - 1
 }
 
-} // namespace dsp
-} // namespace aica
-#endif
+} // namespace aica::dsp

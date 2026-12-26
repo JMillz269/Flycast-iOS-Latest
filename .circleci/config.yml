@@ -14,6 +14,10 @@ parameters:
   resource-class:
     type: string
     default: "m4pro.medium"
+  # Set to ON to build without the recompilers and any JIT code, only the cached interpreter (App Store)
+  no-jit:
+    type: string
+    default: "OFF"
 
 jobs:
   build-ios:
@@ -92,7 +96,8 @@ jobs:
               -G Xcode \
               -DCMAKE_SYSTEM_NAME=iOS \
               -DCMAKE_XCODE_ATTRIBUTE_GCC_OPTIMIZATION_LEVEL=3 \
-              -DCMAKE_BUILD_TYPE=$BUILD_TYPE
+              -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+              -DNO_JIT=<< pipeline.parameters.no-jit >>
 
       - run:
           name: Build Release (also produces Flycast.ipa)
@@ -111,7 +116,9 @@ jobs:
               exit 1
             fi
             mkdir -p artifact
-            cp "$IPA" "artifact/Flycast-iOS-${FLYCAST_VERSION}.ipa"
+            SUFFIX=""
+            if [ "<< pipeline.parameters.no-jit >>" = "ON" ]; then SUFFIX="-NoJIT"; fi
+            cp "$IPA" "artifact/Flycast-iOS-${FLYCAST_VERSION}${SUFFIX}.ipa"
             ls -lh artifact
 
       - store_artifacts:
@@ -131,4 +138,5 @@ workflows:
             branches:
               only:
                 - native-metal-renderer
+                - cached-interpreter
                 - main

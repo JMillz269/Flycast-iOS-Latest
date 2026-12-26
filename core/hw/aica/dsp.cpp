@@ -1,5 +1,6 @@
 #include "dsp.h"
 #include "aica.h"
+#include "oslib/jit.h"
 /*
 	DSP rec_v1
 
@@ -96,15 +97,38 @@ void DecodeInst(const u32 *IPtr, Instruction *i)
 }
 
 #if FEAT_DSPREC == DYNAREC_NONE
-void recInit() {
+static bool selectRecompiler() {
+	return false;
 }
-
 void recTerm() {
 }
-
 void recompile() {
 }
+void runStep() {
+}
+#else
+static bool recInitialized;
+
+// Is the recompiler used? If not, it's because generating code isn't allowed or because the user disabled it.
+static bool selectRecompiler()
+{
+	static bool failed;
+	if (!jit::enabled() || failed)
+		return false;
+	if (!recInitialized)
+	{
+		recInitialized = recInit();
+		if (!recInitialized)
+		{
+			ERROR_LOG(AICA, "DSP recompiler: can't allocate executable memory");
+			failed = true;
+		}
+	}
+	return recInitialized;
+}
 #endif
+
+static bool recompiled;
 
 void init()
 {
@@ -113,8 +137,6 @@ void init()
 	state.RBP = 0;
 	state.MDEC_CT = 1;
 	state.dirty = true;
-
-	recInit();
 }
 
 void writeProg(u32 addr)
@@ -127,13 +149,18 @@ void term()
 {
 	state.stopped = true;
 	recTerm();
+#if FEAT_DSPREC != DYNAREC_NONE
+	recInitialized = false;
+#endif
 }
 
 void step()
 {
-	if (state.dirty)
+	const bool useRecompiler = selectRecompiler();
+	if (state.dirty || useRecompiler != recompiled)
 	{
 		state.dirty = false;
+		recompiled = useRecompiler;
 		state.stopped = true;
 		for (u32 instr : DSPData->MPRO)
 			if (instr != 0)
@@ -142,11 +169,19 @@ void step()
 				break;
 			}
 		if (!state.stopped)
-			recompile();
+		{
+			if (useRecompiler)
+				recompile();
+			else
+				interpreterDecode();
+		}
 	}
 	if (state.stopped)
 		return;
-	runStep();
+	if (useRecompiler)
+		runStep();
+	else
+		interpreterStep();
 }
 
 } // namespace aica::dsp

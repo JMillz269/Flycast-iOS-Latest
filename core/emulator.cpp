@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "emulator.h"
+#include "oslib/jit.h"
 #include "types.h"
 #include "stdclass.h"
 #include "cfg/option.h"
@@ -518,6 +519,7 @@ void Emulator::init()
 		verify(state == Init);
 		return;
 	}
+	jit::update();
 	// Default platform
 	setPlatform(DC_PLATFORM_DREAMCAST);
 
@@ -999,6 +1001,7 @@ void Emulator::start()
 		return;
 	}
 	state = Running;
+	jit::update();
 	SetMemoryHandlers();
 	if (config::GGPOEnable && config::ThreadedRendering)
 		// Not supported with GGPO

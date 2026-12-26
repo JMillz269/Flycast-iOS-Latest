@@ -415,11 +415,14 @@ void recompile()
 	JITWriteProtect(true);
 }
 
-void recInit()
+bool recInit()
 {
 	u8 *pCodeBuffer;
 	bool rc = virtmem::prepare_jit_block(DynCode, CodeSize, (void**)&pCodeBuffer);
-	verify(rc);
+	if (!rc)
+		return false;
+
+	return true;
 }
 
 void recTerm()

@@ -265,6 +265,7 @@ void bm_DiscardBlock(RuntimeBlockInfo* block)
 void bm_Periodical_1s()
 {
 	bm_CleanupDeletedBlocks();
+	Sh4Recompiler::Instance->logCpuUsage();
 }
 
 void bm_vmem_pagefill(void** ptr, u32 size_bytes)

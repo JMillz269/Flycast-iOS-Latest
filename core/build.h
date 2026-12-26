@@ -21,6 +21,8 @@
 //FEAT_SHREC, FEAT_AREC, FEAT_DSPREC
 #define DYNAREC_NONE	0x40000001
 #define DYNAREC_JIT		0x40000002
+// FEAT_SHREC only: cached interpreter. Uses the same blocks as the recompiler but doesn't generate any code
+#define DYNAREC_INTERP	0x40000003
 
 //automatic
 
@@ -49,6 +51,13 @@
 
 #if defined(TARGET_NO_REC)
 #define FEAT_SHREC DYNAREC_NONE
+#define FEAT_AREC DYNAREC_NONE
+#define FEAT_DSPREC DYNAREC_NONE
+#endif
+
+#if defined(TARGET_NO_JIT)
+// No code generation at all
+#define FEAT_SHREC DYNAREC_INTERP
 #define FEAT_AREC DYNAREC_NONE
 #define FEAT_DSPREC DYNAREC_NONE
 #endif

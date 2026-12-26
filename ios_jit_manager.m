@@ -9,6 +9,7 @@
 
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <math.h>
 #include <string.h>
@@ -203,6 +204,17 @@ bool ios_process_is_debugged(void) {
         return false;
     }
     return (flags & CS_DEBUGGED) != 0;
+}
+
+bool ios_debugger_attached(void) {
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, sizeof(mib) / sizeof(mib[0]), &info, &size, NULL, 0) != 0) {
+        return false;
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
 }
 
 bool ios_can_use_txm_jit(void) {

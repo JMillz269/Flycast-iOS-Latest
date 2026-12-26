@@ -40,8 +40,11 @@ static struct sigaction next_segv_handler;
 static struct sigaction next_bus_handler;
 #endif
 
+volatile u32 faultCount;
+
 void fault_handler(int sn, siginfo_t * si, void *segfault_ctx)
 {
+	faultCount = faultCount + 1;
 	// Ram watcher for net rollback
 	if (memwatch::writeAccess(si->si_addr))
 		return;

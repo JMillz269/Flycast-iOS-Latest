@@ -5,6 +5,7 @@
 #include "cfg/option.h"
 #ifdef TARGET_IPHONE
 #include "ios_jit_manager.h"
+#include "virtmem.h"
 #endif
 #include <atomic>
 
@@ -26,6 +27,15 @@ void update()
 	{
 		NOTICE_LOG(DYNAREC, "JIT is available");
 		allowed = true;
+	}
+	// On TXM devices the JIT enabler's script stays attached until the JIT memory is set up. Until then, it stops
+	// the whole app each time a write-protected page is accessed (textures, code), which is very slow.
+	// So this must be done even if the recompilers aren't used.
+	if (ios_debugger_attached())
+	{
+		NOTICE_LOG(DYNAREC, "Debugger attached");
+		virtmem::txm_release_debugger();
+		NOTICE_LOG(DYNAREC, "Debugger %s", ios_debugger_attached() ? "still attached: expect slowdowns" : "detached");
 	}
 #endif
 }

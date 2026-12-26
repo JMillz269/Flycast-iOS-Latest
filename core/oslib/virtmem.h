@@ -66,6 +66,8 @@ bool region_set_exec(void *start, std::size_t len);
 #if defined(TARGET_IPHONE) && !defined(TARGET_NO_JIT)
 // True when JIT code lives in the iOS TXM dual-mapped pool (nothing to mprotect)
 bool txm_jit_active();
+// Prepare the TXM JIT pool if needed and detach the JIT enabler's debugger. Must only be called if it's attached.
+void txm_release_debugger();
 #endif
 
 } // namespace vmem

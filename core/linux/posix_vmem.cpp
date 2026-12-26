@@ -286,6 +286,20 @@ bool txm_jit_active() {
     return init_txm_jit_pool();
 }
 
+void txm_release_debugger()
+{
+    if (!ios_device_has_txm())
+        // Not using universal.js
+        return;
+    // The pool is prepared even if it isn't needed now: this can't be done once the debugger is gone,
+    // and the user can switch to the recompiler later.
+    // The debugger is detached when this succeeds. If it fails, or was done earlier and JIT has been enabled again,
+    // the debugger is still waiting for the command. Sending it twice would crash.
+    const bool alreadyDone = g_txm_pool.initialized;
+    if (alreadyDone || !init_txm_jit_pool())
+        ios_txm_detach();
+}
+
 static bool init_txm_jit_pool()
 {
     if (g_txm_pool.initialized)

@@ -118,6 +118,8 @@ void Sh4Recompiler::Run()
 	INFO_LOG(DYNAREC, "cntx // fpcb offset: %td // pc offset: %td // pc %08X", (u8*)p_sh4rcb->fpcb - sh4_dyna_rcb,
 			(u8*)&getContext()->pc - sh4_dyna_rcb, getContext()->pc);
 	
+	// New thread, and don't count the time spent in the menus
+	stats = {};
 	inMainloop = true;
 	try {
 		sh4Dynarec->mainloop(sh4_dyna_rcb);
@@ -495,21 +497,23 @@ void Sh4Recompiler::logCpuUsage()
 {
 #if defined(__APPLE__) || defined(__linux__)
 	constexpr int PERIOD = 10;
-	static int count;
-	static u64 lastTime;
-	if (!inMainloop || ++count < PERIOD)
+	if (!inMainloop || (stats.realTime != 0 && ++stats.seconds < PERIOD))
 		return;
-	count = 0;
 	timespec ts;
 	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
 		return;
-	const u64 now = (u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-	// The time restarts from 0 with each new thread
-	if (lastTime != 0 && now > lastTime)
-		// 100% means that a whole core is needed to run at full speed
-		NOTICE_LOG(DYNAREC, "SH4 %s: the emulation thread needs %d%% of a CPU core", isJitActive() ? "recompiler" : "cached interpreter",
-				(int)((now - lastTime) / (PERIOD * 10)));
-	lastTime = now;
+	const u64 cpuTime = (u64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	const u64 realTime = getTimeMs();
+	const u32 faults = faultCount;
+	if (stats.realTime != 0 && realTime > stats.realTime)
+		// 100% of a core means that a whole core is needed to run at full speed.
+		// If the speed is low but less than 100% is needed, the emulation thread is waiting for something.
+		NOTICE_LOG(DYNAREC, "SH4 %s: speed %d%%, the emulation thread needs %d%% of a CPU core, %d page faults",
+				isJitActive() ? "recompiler" : "cached interpreter",
+				(int)(PERIOD * 1000 * 100 / (realTime - stats.realTime)),
+				(int)((cpuTime - stats.cpuTime) / (PERIOD * 10)),
+				faults - stats.faults);
+	stats = { 0, cpuTime, realTime, faults };
 #endif
 }
 

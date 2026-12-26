@@ -151,4 +151,10 @@ private:
 	void selectBackend();
 
 	bool inMainloop = false;
+	struct {
+		int seconds;
+		u64 cpuTime;
+		u64 realTime;
+		u32 faults;
+	} stats {};
 };

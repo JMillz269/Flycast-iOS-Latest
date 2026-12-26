@@ -12,6 +12,8 @@ void os_SetupInput();
 void os_TermInput();
 void os_UpdateInputState();
 void os_InstallFaultHandler();
+// Number of memory access faults handled so far (Unix only)
+extern volatile u32 faultCount;
 void os_UninstallFaultHandler();
 void os_RunInstance(int argc, const char *argv[]);
 void os_SetThreadName(const char *name);
